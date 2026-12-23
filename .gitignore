@@ -1,0 +1,11 @@
+dist/
+build/
+*.so
+*.dylib
+*.dll
+*.h
+*.zip
+*.sha256
+checksums.txt
+*-state.json
+*-state.json.tmp

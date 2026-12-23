@@ -1,0 +1,27 @@
+{
+  "schema_version": 1,
+  "plugins": [
+    {
+      "id": "antigravity-quota-guard",
+      "name": "Antigravity Quota Guard",
+      "description": "Zero-idle 429 event-driven Antigravity quota guard for CLIProxyAPI: confirms Gemini 5-hour and weekly quota exhaustion on HTTP 429, auto-disables exhausted credentials via host.auth.save, and re-enables them locally at resetTime with zero extra polling.",
+      "author": "thly918",
+      "repository": "https://github.com/thly918/antigravity-quota-guard",
+      "logo": "https://raw.githubusercontent.com/thly918/antigravity-quota-guard/main/logo.svg",
+      "homepage": "https://github.com/thly918/antigravity-quota-guard",
+      "license": "MIT",
+      "tags": [
+        "Antigravity",
+        "Quota",
+        "Auto Disable",
+        "Management"
+      ],
+      "locales": {
+        "zh-CN": {
+          "name": "反重力额度守卫",
+          "description": "零空转、纯 429 事件驱动的 Antigravity 额度守卫插件：平时空闲零轮询，仅在触发 429 时单次确认 Gemini 5 小时与周限额是否耗尽并自动禁用账号，重置时间到达后本地零请求自动重新启用，严格隔离手动禁用账号，并可选开启活跃流量低频懒探测。"
+        }
+      }
+    }
+  ]
+}

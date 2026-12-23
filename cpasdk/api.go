@@ -1,0 +1,158 @@
+package cpasdk
+
+import (
+	"encoding/json"
+	"net/http"
+	"net/url"
+	"time"
+)
+
+const (
+	ConfigFieldTypeString  = "string"
+	ConfigFieldTypeInteger = "integer"
+	ConfigFieldTypeBoolean = "boolean"
+	ConfigFieldTypeEnum    = "enum"
+)
+
+// ConfigField matches github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi.ConfigField.
+// Note: CLIProxyAPI defines these structs without json tags (PascalCase wire fields).
+type ConfigField struct {
+	Name        string
+	Type        string
+	Default     any
+	EnumValues  []string
+	Description string
+}
+
+// Metadata matches github.com/router-for-me/CLIProxyAPI/v8/sdk/pluginapi.Metadata.
+type Metadata struct {
+	Name             string
+	Version          string
+	Author           string
+	GitHubRepository string
+	Logo             string
+	ConfigFields     []ConfigField
+}
+
+// RegisterResponse matches internal/pluginhost.rpcRegistration.
+type RegisterResponse struct {
+	SchemaVersion uint32          `json:"schema_version"`
+	Metadata      Metadata        `json:"metadata"`
+	Capabilities  map[string]bool `json:"capabilities"`
+}
+
+// HostAuthFileEntry matches sdk/pluginapi.HostAuthFileEntry.
+type HostAuthFileEntry struct {
+	ID            string    `json:"id,omitempty"`
+	AuthIndex     string    `json:"auth_index,omitempty"`
+	Name          string    `json:"name"`
+	Type          string    `json:"type,omitempty"`
+	Provider      string    `json:"provider,omitempty"`
+	Label         string    `json:"label,omitempty"`
+	Status        string    `json:"status,omitempty"`
+	StatusMessage string    `json:"status_message,omitempty"`
+	Disabled      bool      `json:"disabled,omitempty"`
+	Unavailable   bool      `json:"unavailable,omitempty"`
+	RuntimeOnly   bool      `json:"runtime_only,omitempty"`
+	Source        string    `json:"source,omitempty"`
+	Path          string    `json:"path,omitempty"`
+	Email         string    `json:"email,omitempty"`
+	ProjectID     string    `json:"project_id,omitempty"`
+	ModTime       time.Time `json:"modtime,omitempty"`
+}
+
+type HostAuthListResponse struct {
+	Files []HostAuthFileEntry `json:"files"`
+}
+
+type HostAuthGetRequest struct {
+	AuthIndex string `json:"auth_index"`
+}
+
+type HostAuthGetResponse struct {
+	AuthIndex string          `json:"auth_index"`
+	Name      string          `json:"name,omitempty"`
+	Path      string          `json:"path,omitempty"`
+	JSON      json.RawMessage `json:"json"`
+}
+
+type HostAuthSaveRequest struct {
+	Name string          `json:"name"`
+	JSON json.RawMessage `json:"json"`
+}
+
+type HostAuthSaveResponse struct {
+	Name string `json:"name"`
+	Path string `json:"path"`
+}
+
+type HostRoutingResetCooldownRequest struct {
+	AuthIndex string `json:"auth_index"`
+}
+
+// HTTPResponse matches sdk/pluginapi.HTTPResponse (PascalCase wire fields).
+type HTTPResponse struct {
+	StatusCode int
+	Headers    http.Header
+	Body       []byte
+}
+
+// UsageRecord matches sdk/pluginapi.UsageRecord (flat PascalCase wire payload).
+type UsageRecord struct {
+	RequestID       string
+	TraceID         string
+	Provider        string
+	Model           string
+	Alias           string
+	AuthID          string
+	AuthIndex       string
+	AuthType        string
+	RequestedAt     time.Time
+	Failed          bool
+	Failure         UsageFailure
+	ResponseHeaders http.Header
+}
+
+// UsageFailure matches sdk/pluginapi.UsageFailure.
+type UsageFailure struct {
+	StatusCode int
+	Body       string
+}
+
+// ManagementRouteDescriptor matches sdk/pluginapi.ManagementRoute.
+type ManagementRouteDescriptor struct {
+	Method      string
+	Path        string
+	Menu        string
+	Description string
+}
+
+// ResourceRouteDescriptor matches sdk/pluginapi.ResourceRoute.
+type ResourceRouteDescriptor struct {
+	Path        string
+	Menu        string
+	Description string
+}
+
+// ManagementRegisterResponse matches internal/pluginhost.rpcManagementRegistrationResponse.
+type ManagementRegisterResponse struct {
+	Routes    []ManagementRouteDescriptor `json:"routes,omitempty"`
+	Resources []ResourceRouteDescriptor   `json:"resources,omitempty"`
+}
+
+// ManagementRequest matches sdk/pluginapi.ManagementRequest.
+type ManagementRequest struct {
+	Method         string
+	Path           string
+	Headers        http.Header
+	Query          url.Values
+	Body           []byte
+	HostCallbackID string `json:"host_callback_id,omitempty"`
+}
+
+// ManagementResponse matches sdk/pluginapi.ManagementResponse.
+type ManagementResponse struct {
+	StatusCode int
+	Headers    http.Header
+	Body       []byte
+}

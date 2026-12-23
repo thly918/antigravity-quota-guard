@@ -1,0 +1,128 @@
+name: Build and Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: linux, arch: amd64, runner: ubuntu-24.04, ext: so }
+          - { os: linux, arch: arm64, runner: ubuntu-24.04-arm, ext: so }
+          - { os: darwin, arch: amd64, runner: macos-15-intel, ext: dylib }
+          - { os: darwin, arch: arm64, runner: macos-15, ext: dylib }
+          - { os: windows, arch: amd64, runner: ubuntu-24.04, ext: dll, triple: x86_64 }
+          - { os: windows, arch: arm64, runner: ubuntu-24.04, ext: dll, triple: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    env:
+      PLUGIN_ID: antigravity-quota-guard
+      LIB: antigravity-quota-guard.${{ matrix.ext }}
+      TARGET: ${{ matrix.os }}_${{ matrix.arch }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        if: matrix.os != 'linux'
+        with:
+          go-version: '1.24.2'
+
+      - name: Install LLVM-MinGW for Windows cross-compilation
+        if: matrix.os == 'windows'
+        run: |
+          curl -fsSL --retry 3 https://github.com/mstorsjo/llvm-mingw/releases/download/20261215/llvm-mingw-20261215-ucrt-ubuntu-22.04-x86_64.tar.xz -o mingw.tar.xz
+          mkdir mingw
+          tar -xf mingw.tar.xz --strip-components=1 -C mingw
+          echo "$PWD/mingw/bin" >> "$GITHUB_PATH"
+          echo "CC=${{ matrix.triple }}-w64-mingw32-clang" >> "$GITHUB_ENV"
+
+      - name: Build and test
+        env:
+          GOOS: ${{ matrix.os }}
+          GOARCH: ${{ matrix.arch }}
+          CGO_ENABLED: '1'
+        run: |
+          mkdir -p build
+          if [ "$GOOS" = linux ]; then
+            docker run --rm -v "$PWD:/src" -w /src -e GOOS -e GOARCH -e LIB golang:1.24-bookworm sh -ec '
+              go test -race ./...
+              go vet ./...
+              go build -buildvcs=false -trimpath -ldflags="-s -w" -buildmode=c-shared -o "build/$LIB" .
+            '
+          else
+            if [ "$GOOS" = darwin ]; then
+              go test -race ./...
+              go vet ./...
+            fi
+            go build -buildvcs=false -trimpath -ldflags="-s -w" -buildmode=c-shared -o "build/$LIB" .
+          fi
+          if [ "$GOOS" = windows ]; then
+            ${{ matrix.triple }}-w64-mingw32-objdump -p "build/$LIB" > exports.txt
+            grep -w cliproxy_plugin_init exports.txt
+          else
+            python3 tests/abi_smoke.py "$PWD/build/$LIB"
+          fi
+
+      - name: Package release zip
+        run: |
+          version=$(sed -n 's/^[[:space:]]*pluginVersion[[:space:]]*=[[:space:]]*"\(.*\)"$/\1/p' abi.go)
+          test -n "$version"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            test "$GITHUB_REF_NAME" = "v$version"
+          fi
+          zip -j "${PLUGIN_ID}_${version}_${TARGET}.zip" "build/$LIB"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: antigravity-quota-guard-${{ env.TARGET }}
+          path: '*.zip'
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: antigravity-quota-guard-*
+          merge-multiple: true
+          path: release-dist
+
+      - name: Verify archives and publish release
+        working-directory: release-dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          VERSION="${RELEASE_TAG#v}"
+          for os in linux darwin windows; do
+            case "$os" in
+              linux) ext=so ;;
+              darwin) ext=dylib ;;
+              windows) ext=dll ;;
+            esac
+            for arch in amd64 arm64; do
+              archive="antigravity-quota-guard_${VERSION}_${os}_${arch}.zip"
+              test -f "$archive"
+              unzip -tq "$archive"
+              test "$(unzip -Z1 "$archive")" = "antigravity-quota-guard.$ext"
+            done
+          done
+          sha256sum *.zip > checksums.txt
+          cat checksums.txt
+          gh release create "$RELEASE_TAG" *.zip checksums.txt \
+            --verify-tag \
+            --title "$RELEASE_TAG" \
+            --generate-notes
