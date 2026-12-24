@@ -13,6 +13,9 @@ const maxAuditEvents = 200
 
 type ManagedDisabledRecord struct {
 	AuthID       string    `json:"auth_id"`
+	Source       string    `json:"source,omitempty"`     // "antigravity", "agy-relay", "ecpa-acp"
+	AccountID    string    `json:"account_id,omitempty"` // raw ID inside source
+	ACPRoot      string    `json:"acp_root,omitempty"`
 	AuthIndex    string    `json:"auth_index"`
 	FileName     string    `json:"file_name"`
 	Email        string    `json:"email,omitempty"`

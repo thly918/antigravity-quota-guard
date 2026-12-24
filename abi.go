@@ -65,7 +65,7 @@ import (
 
 const (
 	pluginID      = "antigravity-quota-guard"
-	pluginVersion = "0.1.1"
+	pluginVersion = "0.2.0"
 	pluginAuthor  = "thly918"
 	pluginRepoURL = "https://github.com/thly918/antigravity-quota-guard"
 	pluginLogoURL = "https://raw.githubusercontent.com/thly918/antigravity-quota-guard/main/logo.svg"

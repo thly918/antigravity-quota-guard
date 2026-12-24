@@ -1,9 +1,11 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"strings"
+	"time"
 
 	"antigravity-quota-guard/cpasdk"
 )
@@ -41,8 +43,10 @@ func managementRoutes() cpasdk.ManagementRegisterResponse {
 
 type accountStatusItem struct {
 	AuthID          string                 `json:"auth_id"`
-	AuthIndex       string                 `json:"auth_index"`
+	Source          string                 `json:"source"` // "ecpa-acp", "agy-relay", "antigravity"
+	AuthIndex       string                 `json:"auth_index,omitempty"`
 	FileName        string                 `json:"file_name"`
+	Label           string                 `json:"label,omitempty"`
 	Email           string                 `json:"email,omitempty"`
 	Disabled        bool                   `json:"disabled"`
 	ManagedDisabled *ManagedDisabledRecord `json:"managed_disabled,omitempty"`
@@ -54,6 +58,12 @@ type statusResponse struct {
 	Version            string              `json:"version"`
 	Config             Config              `json:"config"`
 	HostError          string              `json:"host_error,omitempty"`
+	ACPRoot            string              `json:"acp_root,omitempty"`
+	ACPError           string              `json:"acp_error,omitempty"`
+	ACPPoolEnabled     bool                `json:"acp_pool_enabled,omitempty"`
+	AgyBinary          string              `json:"agy_binary,omitempty"`
+	AgyVersion         string              `json:"agy_version,omitempty"`
+	AgyError           string              `json:"agy_error,omitempty"`
 	TotalAuthFiles     int                 `json:"total_auth_files"`
 	SkippedRuntimeOnly int                 `json:"skipped_runtime_only,omitempty"`
 	ProvidersSummary   map[string]int      `json:"providers_summary,omitempty"`
@@ -148,8 +158,10 @@ func handleManagement(engine *GuardEngine, req cpasdk.ManagementRequest) cpasdk.
 func (e *GuardEngine) buildStatusResponse() statusResponse {
 	var list cpasdk.HostAuthListResponse
 	var hostErr string
-	if err := e.call(cpasdk.MethodHostAuthList, struct{}{}, &list); err != nil {
-		hostErr = err.Error()
+	if e.call != nil {
+		if err := e.call(cpasdk.MethodHostAuthList, struct{}{}, &list); err != nil {
+			hostErr = err.Error()
+		}
 	}
 
 	e.mu.Lock()
@@ -164,35 +176,99 @@ func (e *GuardEngine) buildStatusResponse() statusResponse {
 	providers := make(map[string]int)
 	skippedRuntime := 0
 	accounts := make([]accountStatusItem, 0)
+
+	// 1. ECPA ACP accounts from <core_base_dir>/acp/antigravity/accounts.json.
+	acpRoot := e.discoverACPRoot(list.Files)
+	var acpErr string
+	var acpPool bool
+	if acpRoot != "" {
+		bridge := readACPBridgeConfig(acpRoot)
+		acpPool = bridge.poolEnabled()
+		reg, _, err := readACPRegistry(acpRoot)
+		if err != nil {
+			acpErr = err.Error()
+		} else {
+			for _, acc := range reg.Accounts {
+				if !acc.isSaved() {
+					continue
+				}
+				stateKey := acpAccountKey(acc.ID)
+				item := accountStatusItem{
+					AuthID:   stateKey,
+					Source:   sourceECPAACP,
+					FileName: "acp/" + acc.ID,
+					Label:    acc.Label,
+					Email:    acc.Email,
+					Disabled: !acc.isEnabled(),
+				}
+				if rec, ok := e.store.GetDisabled(stateKey); ok {
+					recCopy := rec
+					item.ManagedDisabled = &recCopy
+				}
+				if rt, ok := rtCopy[stateKey]; ok {
+					rtVal := rt
+					item.Runtime = &rtVal
+				}
+				accounts = append(accounts, item)
+			}
+		}
+	}
+
+	// 2. CPA host auth files (agy-relay + native antigravity).
 	for _, f := range list.Files {
 		prov := strings.ToLower(strings.TrimSpace(firstNonEmptyStr(f.Provider, f.Type)))
 		if prov == "" {
 			prov = "unknown"
 		}
 		providers[prov]++
-		if !isAntigravityProvider(prov) {
+
+		var source, stateKey string
+		switch {
+		case isAgyRelayProvider(prov):
+			source = sourceAgyRelay
+			stateKey = agyRelayAccountKey(f.ID)
+		case isAntigravityProvider(prov):
+			source = sourceNative
+			stateKey = f.ID
+		default:
 			continue
 		}
+
 		if f.RuntimeOnly {
 			skippedRuntime++
 			continue
 		}
 		item := accountStatusItem{
-			AuthID:    f.ID,
+			AuthID:    stateKey,
+			Source:    source,
 			AuthIndex: f.AuthIndex,
 			FileName:  f.Name,
+			Label:     f.Label,
 			Email:     f.Email,
 			Disabled:  f.Disabled,
 		}
-		if rec, ok := e.store.GetDisabled(f.ID); ok {
+		if rec, ok := e.store.GetDisabled(stateKey); ok {
 			recCopy := rec
 			item.ManagedDisabled = &recCopy
 		}
-		if rt, ok := rtCopy[f.ID]; ok {
+		if rt, ok := rtCopy[stateKey]; ok {
 			rtVal := rt
 			item.Runtime = &rtVal
 		}
 		accounts = append(accounts, item)
+	}
+
+	// Inspect agy CLI binary status (fast cached check) when ACP or AgyRelay accounts are present.
+	var agyBin, agyVer, agyErr string
+	if acpRoot != "" || providers["agy-relay"] > 0 || providers["cpa-agy-relay"] > 0 || e.cfg.AgyBinaryPath != "" {
+		inspectCtx, cancel := context.WithTimeout(e.rootCtx, 5*time.Second)
+		bin, ver, _, err := e.agy.inspect(inspectCtx, e.cfg.AgyBinaryPath)
+		cancel()
+		agyBin = bin
+		agyVer = ver
+		if err != nil {
+			agyErr = err.Error()
+		}
 	}
 
 	return statusResponse{
@@ -200,6 +276,12 @@ func (e *GuardEngine) buildStatusResponse() statusResponse {
 		Version:            pluginVersion,
 		Config:             e.cfg,
 		HostError:          hostErr,
+		ACPRoot:            acpRoot,
+		ACPError:           acpErr,
+		ACPPoolEnabled:     acpPool,
+		AgyBinary:          agyBin,
+		AgyVersion:         agyVer,
+		AgyError:           agyErr,
 		TotalAuthFiles:     len(list.Files),
 		SkippedRuntimeOnly: skippedRuntime,
 		ProvidersSummary:   providers,
@@ -227,13 +309,14 @@ const dashboardHTML = `<!doctype html>
 <meta name="viewport" content="width=device-width,initial-scale=1" />
 <title>Antigravity Quota Guard</title>
 <style>
-  :root { color-scheme: light dark; --bg:#0f172a; --card:#1e293b; --fg:#f1f5f9; --muted:#94a3b8; --border:#334155; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --btn:#3b82f6; }
-  @media (prefers-color-scheme: light) { :root { --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#64748b; --border:#e2e8f0; } }
+  :root { color-scheme: light dark; --bg:#0f172a; --card:#1e293b; --fg:#f1f5f9; --muted:#94a3b8; --border:#334155; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --btn:#3b82f6; --acp:#38bdf8; --relay:#a78bfa; }
+  @media (prefers-color-scheme: light) { :root { --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#64748b; --border:#e2e8f0; --acp:#0284c7; --relay:#7c3aed; } }
   body { margin:0; padding:16px; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); }
-  .wrap { max-width:1040px; margin:0 auto; }
+  .wrap { max-width:1080px; margin:0 auto; }
   h1 { font-size:20px; margin:0 0 6px; }
-  .sub { color:var(--muted); margin:0 0 14px; font-size:13px; }
+  .sub { color:var(--muted); margin:0 0 12px; font-size:13px; }
   .bar { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; align-items:center; }
+  .env { color:var(--muted); font-size:12px; margin-bottom:12px; display:flex; gap:12px; flex-wrap:wrap; }
   input, button { padding:6px 12px; border-radius:6px; border:1px solid var(--border); background:var(--card); color:var(--fg); font:inherit; }
   button { cursor:pointer; background:var(--btn); color:#fff; border-color:transparent; }
   button:disabled { opacity:.6; cursor:not-allowed; }
@@ -243,13 +326,16 @@ const dashboardHTML = `<!doctype html>
   .notice.err { border-color:var(--err); color:var(--err); }
   .notice.ok { border-color:var(--ok); color:var(--ok); }
   .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; margin-bottom:16px; overflow-x:auto; }
-  table { width:100%; border-collapse:collapse; min-width:560px; }
+  table { width:100%; border-collapse:collapse; min-width:640px; }
   th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); vertical-align:top; }
   th { white-space:nowrap; font-size:13px; color:var(--muted); }
   .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; white-space:nowrap; }
   .b-ok { background:rgba(34,197,94,.18); color:var(--ok); }
   .b-warn { background:rgba(245,158,11,.18); color:var(--warn); }
   .b-err { background:rgba(239,68,68,.18); color:var(--err); }
+  .b-acp { background:rgba(56,189,248,.16); color:var(--acp); }
+  .b-relay { background:rgba(167,139,250,.16); color:var(--relay); }
+  .b-native { background:rgba(148,163,184,.16); color:var(--muted); }
   .muted { color:var(--muted); font-size:12px; }
   .log { max-height:260px; overflow:auto; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
   .log div { padding:4px 0; border-bottom:1px dashed var(--border); word-break:break-word; }
@@ -258,18 +344,19 @@ const dashboardHTML = `<!doctype html>
 <body>
 <div class="wrap">
   <h1>Antigravity Quota Guard · 反重力额度守卫</h1>
-  <p class="sub">零空转 · 纯 429 触发单次确认 · Gemini 5h/周限额自动禁用 · 到点零请求自动启用</p>
+  <p class="sub">支持 ECPA ACP · AgyRelay · 原生 OAuth ｜ 零空转 · 429 触发确认 · Gemini 5h/周限额自动禁用 · 到点零请求自动启用</p>
   <form id="authForm" class="bar">
     <input id="key" class="hidden" type="password" placeholder="管理密钥 / Management key" autocomplete="off" />
     <button id="refreshBtn" type="submit">刷新 / Refresh</button>
     <button id="toggleKeyBtn" class="sec" type="button">手动密钥</button>
     <span id="meta" class="muted"></span>
   </form>
+  <div id="envInfo" class="env"></div>
   <div id="notice" class="notice hidden"></div>
   <div class="card">
     <table>
-      <thead><tr><th>账号 / Account</th><th>状态 / Status</th><th>额度快照 / Quota</th><th>自动启用 / Re-enable</th><th>操作 / Actions</th></tr></thead>
-      <tbody id="rows"><tr><td colspan="5" class="muted">正在加载... / Loading...</td></tr></tbody>
+      <thead><tr><th>来源 / Source</th><th>账号 / Account</th><th>状态 / Status</th><th>额度快照 / Quota</th><th>自动启用 / Re-enable</th><th>操作 / Actions</th></tr></thead>
+      <tbody id="rows"><tr><td colspan="6" class="muted">正在加载... / Loading...</td></tr></tbody>
     </table>
   </div>
   <div class="card">
@@ -283,6 +370,7 @@ const keyInput = document.getElementById('key');
 const refreshBtn = document.getElementById('refreshBtn');
 const toggleKeyBtn = document.getElementById('toggleKeyBtn');
 const noticeEl = document.getElementById('notice');
+const envEl = document.getElementById('envInfo');
 
 function headers() {
   const k = keyInput.value.trim();
@@ -308,6 +396,11 @@ function el(tag, attrs, text) {
   if (text !== undefined) n.textContent = String(text);
   return n;
 }
+function sourceBadge(src) {
+  if (src === 'ecpa-acp') return el('span', { className: 'badge b-acp' }, 'ECPA ACP');
+  if (src === 'agy-relay') return el('span', { className: 'badge b-relay' }, 'AgyRelay');
+  return el('span', { className: 'badge b-native' }, 'Native OAuth');
+}
 async function load(manual) {
   const tbody = document.getElementById('rows');
   const logs = document.getElementById('logs');
@@ -317,6 +410,7 @@ async function load(manual) {
     const r = await fetch(API + '/status', { headers: headers() });
     tbody.textContent = '';
     logs.textContent = '';
+    envEl.textContent = '';
     if (!r.ok) {
       if (r.status === 401 || r.status === 403) {
         keyInput.classList.remove('hidden');
@@ -325,7 +419,7 @@ async function load(manual) {
         showNotice('加载状态失败：HTTP ' + r.status, 'err');
       }
       const tr = el('tr');
-      tr.appendChild(el('td', { colspan: '5', className: 'muted' }, 'HTTP ' + r.status));
+      tr.appendChild(el('td', { colspan: '6', className: 'muted' }, 'HTTP ' + r.status));
       tbody.appendChild(tr);
       return;
     }
@@ -339,31 +433,39 @@ async function load(manual) {
       (d.config.dry_run ? ' | 试运行' : '') +
       ' | 已更新 ' + nowText;
 
-    if (d.host_error) {
-      showNotice('读取 CPA 凭据列表失败（host.auth.list）：' + d.host_error, 'err');
+    envEl.appendChild(el('span', null, 'ECPA ACP 目录: ' + (d.acp_root ? d.acp_root + (d.acp_pool_enabled ? '（多账号池已开）' : '（单活账号）') : '未发现（可在插件配置填 acp_root_dir）')));
+    if (d.agy_binary) {
+      envEl.appendChild(el('span', null, 'agy CLI: ' + d.agy_binary + (d.agy_version ? ' (' + d.agy_version + ')' : '')));
+    } else if (d.agy_error) {
+      envEl.appendChild(el('span', null, 'agy CLI: ' + d.agy_error));
+    }
+
+    const errs = [d.host_error, d.acp_error, d.agy_error].filter(Boolean);
+    if (errs.length) {
+      showNotice(errs.join(' | '), 'err');
     } else if (manual) {
-      showNotice('已连接并刷新成功（' + nowText + '），共检测到 ' + (d.accounts ? d.accounts.length : 0) + ' 个反重力凭据。', 'ok');
+      showNotice('已连接并刷新成功（' + nowText + '），共检测到 ' + (d.accounts ? d.accounts.length : 0) + ' 个反重力账号。', 'ok');
     } else {
       showNotice('');
     }
 
     if (!d.accounts || !d.accounts.length) {
       const tr = el('tr');
-      let emptyMsg = '未发现 Antigravity 凭据';
-      if (d.host_error) {
-        emptyMsg = '读取凭据列表出错：' + d.host_error;
-      } else {
-        const provs = d.providers_summary ? Object.keys(d.providers_summary).map(k => k + ':' + d.providers_summary[k]).join(', ') : '';
-        emptyMsg += '（CPA 共加载 ' + (d.total_auth_files || 0) + ' 个凭据' + (provs ? '：' + provs : '') + (d.skipped_runtime_only ? '，其中 ' + d.skipped_runtime_only + ' 个为 runtime_only 虚拟凭据' : '') + '）';
-      }
-      tr.appendChild(el('td', { colspan: '5', className: 'muted' }, emptyMsg));
+      const provs = d.providers_summary ? Object.keys(d.providers_summary).map(k => k + ':' + d.providers_summary[k]).join(', ') : '';
+      const emptyMsg = '未发现 Antigravity 账号（CPA 共加载 ' + (d.total_auth_files || 0) + ' 个凭据' + (provs ? '：' + provs : '') + '）';
+      tr.appendChild(el('td', { colspan: '6', className: 'muted' }, emptyMsg));
       tbody.appendChild(tr);
     } else {
       d.accounts.forEach(a => {
         const tr = el('tr');
+        const tdSrc = el('td');
+        tdSrc.appendChild(sourceBadge(a.source));
+        tr.appendChild(tdSrc);
+
         const tdAcc = el('td');
-        tdAcc.appendChild(el('div', null, a.email || a.file_name));
-        tdAcc.appendChild(el('div', { className: 'muted' }, a.file_name));
+        tdAcc.appendChild(el('div', null, a.email || a.label || a.file_name));
+        const sub = [a.label && a.email && a.label !== a.email ? a.label : '', a.file_name].filter(Boolean).join(' · ');
+        tdAcc.appendChild(el('div', { className: 'muted' }, sub));
         tr.appendChild(tdAcc);
 
         const tdSt = el('td');
@@ -384,6 +486,8 @@ async function load(manual) {
           if (g.five_hour) parts.push('5h: ' + g.five_hour.remaining_percent + '%');
           if (g.weekly) parts.push('周: ' + g.weekly.remaining_percent + '%');
           tdQ.appendChild(el('div', null, parts.join(' / ')));
+          const rst = (g.five_hour && g.five_hour.reset_at) || (g.weekly && g.weekly.reset_at);
+          if (rst) tdQ.appendChild(el('div', { className: 'muted' }, '重置: ' + new Date(rst).toLocaleString()));
         } else {
           tdQ.appendChild(el('span', { className: 'muted' }, '尚未触发探测'));
         }

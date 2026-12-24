@@ -22,6 +22,8 @@ type Config struct {
 	RequestTimeoutSeconds     int    `yaml:"request_timeout_seconds" json:"request_timeout_seconds"`
 	DryRun                    bool   `yaml:"dry_run" json:"dry_run"`
 	StateFile                 string `yaml:"state_file" json:"state_file"`
+	ACPRootDir                string `yaml:"acp_root_dir" json:"acp_root_dir"`
+	AgyBinaryPath             string `yaml:"agy_binary_path" json:"agy_binary_path"`
 }
 
 func defaultConfig() Config {
@@ -81,6 +83,8 @@ func parseConfig(raw []byte) (Config, error) {
 	if cfg.StateFile == "" {
 		cfg.StateFile = defaultConfig().StateFile
 	}
+	cfg.ACPRootDir = strings.TrimSpace(cfg.ACPRootDir)
+	cfg.AgyBinaryPath = strings.TrimSpace(cfg.AgyBinaryPath)
 	return cfg, nil
 }
 
@@ -152,6 +156,18 @@ func configFields() []cpasdk.ConfigField {
 			Type:        cpasdk.ConfigFieldTypeString,
 			Default:     "plugins/antigravity-quota-guard-state.json",
 			Description: "持久化托管禁用状态的文件路径（重启后自动恢复计时，不误动手动禁用账号）。",
+		},
+		{
+			Name:        "acp_root_dir",
+			Type:        cpasdk.ConfigFieldTypeString,
+			Default:     "",
+			Description: "可选：ECPA ACP 数据目录路径（如 /data/cpa-core/acp/antigravity）；留空自动探测。",
+		},
+		{
+			Name:        "agy_binary_path",
+			Type:        cpasdk.ConfigFieldTypeString,
+			Default:     "",
+			Description: "可选：官方 agy CLI 可执行文件路径（如 /opt/ecpa/agy）；留空自动探测。",
 		},
 	}
 }

@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -429,5 +431,232 @@ func TestStatusResponseDiagnosticsAndHostError(t *testing.T) {
 	}
 	if st.ProvidersSummary["codex"] != 1 || st.ProvidersSummary["antigravity"] != 2 {
 		t.Fatalf("unexpected providers summary: %+v", st.ProvidersSummary)
+	}
+}
+
+func TestParseAgyUsageSnapshotAndArgs(t *testing.T) {
+	if args, err := agyQuotaCommandArgs("1.5.25\n"); err != nil || len(args) != 2 || args[0] != "usage" {
+		t.Fatalf("unexpected args for 1.5.25: %v %v", args, err)
+	}
+	if args, err := agyQuotaCommandArgs("1.5.21"); err != nil || len(args) != 4 || args[1] != "/usage" {
+		t.Fatalf("unexpected args for 1.5.21: %v %v", args, err)
+	}
+	if _, err := agyQuotaCommandArgs("1.1.10"); err == nil {
+		t.Fatalf("expected error for agy 1.1.10")
+	}
+
+	raw := []byte(`{
+  "status": "SUCCESS",
+  "command": {
+    "name": "usage",
+    "data": {
+      "groups": [
+        {
+          "name": "Gemini Models",
+          "buckets": [
+            {"id": "gemini-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0.925, "reset_time": "2099-11-21T06:20:27Z"},
+            {"id": "gemini-5h", "name": "Five Hour Limit Remaining", "window": "5h", "remaining_fraction": 0.0, "reset_time": "2099-11-15T19:16:01Z"}
+          ]
+        },
+        {
+          "name": "Claude and GPT models",
+          "buckets": [
+            {"id": "3p-weekly", "name": "Weekly Limit Remaining", "window": "weekly", "remaining_fraction": 0, "reset_time": "2099-11-19T02:31:24Z"},
+            {"id": "3p-5h", "name": "Five Hour Limit Remaining", "window": "5h", "disabled": true, "remaining_fraction": 1}
+          ]
+        }
+      ]
+    }
+  }
+}`)
+	now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	snap, err := parseAgyUsageSnapshot(raw, now)
+	if err != nil {
+		t.Fatalf("parseAgyUsageSnapshot failed: %v", err)
+	}
+	g := snap.Groups["gemini"]
+	if g.FiveHour == nil || g.FiveHour.RemainingPercent != 0 || g.Weekly == nil || g.Weekly.RemainingPercent != 92.5 {
+		t.Fatalf("unexpected gemini group: %+v", g)
+	}
+	c := snap.Groups["claude_gpt"]
+	if c.FiveHour != nil {
+		t.Fatalf("disabled 5h bucket should be skipped, got %+v", c.FiveHour)
+	}
+	if c.Weekly == nil || c.Weekly.RemainingPercent != 0 {
+		t.Fatalf("expected claude_gpt weekly=0, got %+v", c.Weekly)
+	}
+}
+
+func writeFakeAgyScript(t *testing.T, dir, usageJSON, counterFile string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fixture runs on unix")
+	}
+	jsonPath := filepath.Join(dir, "usage-out.json")
+	if err := os.WriteFile(jsonPath, []byte(usageJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	scriptPath := filepath.Join(dir, "agy")
+	script := "#!/bin/sh\n" +
+		"if [ \"$1\" = \"--version\" ]; then echo \"1.5.25\"; exit 0; fi\n" +
+		"if [ -n \"" + counterFile + "\" ]; then echo 1 >> \"" + counterFile + "\"; fi\n" +
+		"cat \"" + jsonPath + "\"\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return scriptPath
+}
+
+func TestECPAACPDisableAndZeroNetworkAutoEnable(t *testing.T) {
+	tmp := t.TempDir()
+	acpRoot := filepath.Join(tmp, "acp", "antigravity")
+	isoHome := filepath.Join(acpRoot, "accounts", "0123456789abcdef0123456789abcdef", "isolated-home")
+	if err := os.MkdirAll(filepath.Join(isoHome, "workspace"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	accountsJSON := `{
+  "active": "0123456789abcdef0123456789abcdef",
+  "accounts": [
+    {
+      "id": "0123456789abcdef0123456789abcdef",
+      "label": "Account 1",
+      "email": "acp1@example.com",
+      "saved": true,
+      "isolated": true,
+      "enabled": true,
+      "priority": 2,
+      "weight": 5,
+      "maxConcurrency": 3,
+      "proxyUrl": "direct"
+    },
+    {
+      "id": "fedcba9876543210fedcba9876543210",
+      "label": "Manual Off",
+      "email": "manual@example.com",
+      "saved": true,
+      "isolated": true,
+      "enabled": false,
+      "priority": 0,
+      "weight": 1,
+      "maxConcurrency": 1
+    }
+  ]
+}`
+	if err := os.WriteFile(filepath.Join(acpRoot, "accounts.json"), []byte(accountsJSON), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(acpRoot, "bridge.json"), []byte(`{"enabled":true,"accountPool":true}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	resetAt := now.Add(5 * time.Hour)
+	usageOut := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","name":"Five Hour Limit Remaining","remaining_fraction":0,"reset_time":"` + resetAt.Format(time.RFC3339) + `"},{"window":"weekly","name":"Weekly Limit Remaining","remaining_fraction":0.5,"reset_time":"` + now.Add(72*time.Hour).Format(time.RFC3339) + `"}]}]}}}`
+	counterFile := filepath.Join(tmp, "calls.log")
+	agyBin := writeFakeAgyScript(t, tmp, usageOut, counterFile)
+
+	cfg := defaultConfig()
+	cfg.StateFile = filepath.Join(tmp, "state.json")
+	cfg.ACPRootDir = acpRoot
+	cfg.AgyBinaryPath = agyBin
+	cfg.EnableBufferSeconds = 20
+
+	curTime := now
+	host := newFakeHost()
+	eng := NewGuardEngine(cfg, host.call, func() time.Time { return curTime })
+
+	// Status should list both saved ACP accounts.
+	st := eng.buildStatusResponse()
+	if st.ACPRoot != acpRoot || !st.ACPPoolEnabled || len(st.Accounts) != 2 {
+		t.Fatalf("unexpected ACP status: root=%q pool=%v accounts=%d", st.ACPRoot, st.ACPPoolEnabled, len(st.Accounts))
+	}
+
+	// Probe account 1 -> should disable it in accounts.json while preserving fields.
+	if _, err := eng.ProbeACPAccount(context.Background(), "0123456789abcdef0123456789abcdef", "429"); err != nil {
+		t.Fatalf("ProbeACPAccount failed: %v", err)
+	}
+	reg, _, err := readACPRegistry(acpRoot)
+	if err != nil {
+		t.Fatalf("readACPRegistry failed: %v", err)
+	}
+	if reg.Accounts[0].isEnabled() {
+		t.Fatalf("expected ACP account 1 to be disabled")
+	}
+	if reg.Accounts[0].Priority != 2 || reg.Accounts[0].Weight != 5 || reg.Accounts[0].MaxConcurrency != 3 || reg.Accounts[0].ProxyURL != "direct" {
+		t.Fatalf("expected ACP account fields to be preserved, got %+v", reg.Accounts[0])
+	}
+	if reg.Accounts[1].isEnabled() {
+		t.Fatalf("manually disabled ACP account must stay disabled")
+	}
+
+	// Reconcile after reset + buffer -> re-enables account 1 with zero extra agy calls, manual stays off.
+	callsBefore, _ := os.ReadFile(counterFile)
+	curTime = resetAt.Add(30 * time.Second)
+	eng.ReconcileDueEnabled(context.Background())
+	callsAfter, _ := os.ReadFile(counterFile)
+	if len(callsAfter) != len(callsBefore) {
+		t.Fatalf("expected zero agy calls during ACP auto re-enable")
+	}
+	reg, _, err = readACPRegistry(acpRoot)
+	if err != nil {
+		t.Fatalf("readACPRegistry after enable failed: %v", err)
+	}
+	if !reg.Accounts[0].isEnabled() {
+		t.Fatalf("expected ACP account 1 to be re-enabled after reset+buffer")
+	}
+	if reg.Accounts[1].isEnabled() {
+		t.Fatalf("manually disabled ACP account must NEVER be auto-enabled")
+	}
+}
+
+func TestAgyRelayProbeDisableAndReenable(t *testing.T) {
+	tmp := t.TempDir()
+	relayHome := filepath.Join(tmp, "relay-home")
+	if err := os.MkdirAll(relayHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 5, 1, 10, 0, 0, 0, time.UTC)
+	weeklyReset := now.Add(48 * time.Hour)
+	usageOut := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","name":"Five Hour Limit Remaining","remaining_fraction":1.0,"disabled":true},{"window":"weekly","name":"Weekly Limit Remaining","remaining_fraction":0,"reset_time":"` + weeklyReset.Format(time.RFC3339) + `"}]}]}}}`
+	agyBin := writeFakeAgyScript(t, tmp, usageOut, "")
+
+	host := newFakeHost()
+	host.files["relay-1"] = cpasdk.HostAuthFileEntry{
+		ID:        "relay-1",
+		AuthIndex: "idx-relay-1",
+		Name:      "agy-relay-u1.json",
+		Type:      "agy-relay",
+		Provider:  "agy-relay",
+		Email:     "relay1@example.com",
+		Disabled:  false,
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"type":     "agy-relay",
+		"email":    "relay1@example.com",
+		"home":     relayHome,
+		"disabled": false,
+	})
+	host.rawJSON["idx-relay-1"] = raw
+
+	cfg := defaultConfig()
+	cfg.StateFile = filepath.Join(tmp, "state.json")
+	cfg.AgyBinaryPath = agyBin
+	cfg.EnableBufferSeconds = 10
+
+	curTime := now
+	eng := NewGuardEngine(cfg, host.call, func() time.Time { return curTime })
+
+	if _, err := eng.ProbeOne(context.Background(), agyRelayAccountKey("relay-1"), "idx-relay-1", "429"); err != nil {
+		t.Fatalf("ProbeOne agy-relay failed: %v", err)
+	}
+	if !host.files["relay-1"].Disabled {
+		t.Fatalf("expected agy-relay credential to be disabled on weekly exhaustion")
+	}
+
+	curTime = weeklyReset.Add(15 * time.Second)
+	eng.ReconcileDueEnabled(context.Background())
+	if host.files["relay-1"].Disabled {
+		t.Fatalf("expected agy-relay credential to be re-enabled after weekly reset")
 	}
 }

@@ -13,6 +13,8 @@ import (
 type hostCaller func(method string, request any, result any) error
 
 type probeTask struct {
+	source    string // sourceNative, sourceAgyRelay, sourceECPAACP
+	stateKey  string
 	authID    string
 	authIndex string
 	trigger   string // "429", "lazy", "manual"
@@ -32,6 +34,7 @@ type GuardEngine struct {
 	call  hostCaller
 	nowFn func() time.Time
 	store *StateStore
+	agy   *agyRunner
 
 	rootCtx    context.Context
 	rootCancel context.CancelFunc
@@ -40,7 +43,7 @@ type GuardEngine struct {
 	probeCh chan probeTask
 
 	mu       sync.Mutex
-	runtime  map[string]*AccountRuntimeState // keyed by authID or authIndex
+	runtime  map[string]*AccountRuntimeState // keyed by stateKey
 	inFlight map[string]bool
 	enqueued map[string]bool
 }
@@ -55,6 +58,7 @@ func NewGuardEngine(cfg Config, call hostCaller, nowFn func() time.Time) *GuardE
 		call:       call,
 		nowFn:      nowFn,
 		store:      NewStateStore(cfg.StateFile),
+		agy:        &agyRunner{},
 		rootCtx:    ctx,
 		rootCancel: cancel,
 		probeCh:    make(chan probeTask, 64),
@@ -69,6 +73,7 @@ func (e *GuardEngine) Start() {
 		return
 	}
 	e.logHost("info", "antigravity-quota-guard started", map[string]any{
+		"version":                    pluginVersion,
 		"watch_groups":               e.cfg.WatchGroups,
 		"disable_on_weekly":          e.cfg.DisableOnWeeklyExhausted,
 		"active_lazy_probe":          e.cfg.ActiveLazyProbe,
@@ -94,40 +99,68 @@ func (e *GuardEngine) HandleUsage(rec cpasdk.UsageRecord) {
 	if !e.cfg.Enabled {
 		return
 	}
-	if !isAntigravityProvider(rec.Provider) {
-		return
-	}
-	if !e.modelMatchesWatchGroups(rec.Model) {
-		return
-	}
-	key := firstNonEmptyStr(rec.AuthID, rec.AuthIndex)
-	if key == "" {
-		return
-	}
-
 	now := e.now()
 	is429 := rec.Failed && rec.Failure.StatusCode == 429
-
-	if is429 {
-		e.maybeEnqueueProbe(probeTask{
-			authID:    rec.AuthID,
-			authIndex: rec.AuthIndex,
-			trigger:   "429",
-		}, time.Duration(e.cfg.ProbeCooldownSeconds)*time.Second, now)
+	if !is429 && !(e.cfg.ActiveLazyProbe && !rec.Failed) {
 		return
 	}
 
-	if e.cfg.ActiveLazyProbe && !rec.Failed {
+	trigger := "lazy"
+	minInterval := time.Duration(e.cfg.LazyProbeIntervalMinutes) * time.Minute
+	if is429 {
+		trigger = "429"
+		minInterval = time.Duration(e.cfg.ProbeCooldownSeconds) * time.Second
+	}
+
+	switch {
+	case isECPAACPProvider(rec.Provider, rec.Model):
+		bareModel := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(rec.Model)), "acp/")
+		if !e.modelMatchesWatchGroups(bareModel) {
+			return
+		}
 		e.maybeEnqueueProbe(probeTask{
+			source:   sourceECPAACP,
+			stateKey: sourceECPAACP + ":pool",
+			trigger:  trigger,
+		}, minInterval, now)
+
+	case isAgyRelayProvider(rec.Provider):
+		bareModel := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(rec.Model)), "agy-relay/")
+		if !e.modelMatchesWatchGroups(bareModel) {
+			return
+		}
+		id := firstNonEmptyStr(rec.AuthID, rec.AuthIndex)
+		if id == "" {
+			return
+		}
+		e.maybeEnqueueProbe(probeTask{
+			source:    sourceAgyRelay,
+			stateKey:  agyRelayAccountKey(id),
 			authID:    rec.AuthID,
 			authIndex: rec.AuthIndex,
-			trigger:   "lazy",
-		}, time.Duration(e.cfg.LazyProbeIntervalMinutes)*time.Minute, now)
+			trigger:   trigger,
+		}, minInterval, now)
+
+	case isAntigravityProvider(rec.Provider):
+		if !e.modelMatchesWatchGroups(rec.Model) {
+			return
+		}
+		id := firstNonEmptyStr(rec.AuthID, rec.AuthIndex)
+		if id == "" {
+			return
+		}
+		e.maybeEnqueueProbe(probeTask{
+			source:    sourceNative,
+			stateKey:  id,
+			authID:    rec.AuthID,
+			authIndex: rec.AuthIndex,
+			trigger:   trigger,
+		}, minInterval, now)
 	}
 }
 
 func (e *GuardEngine) maybeEnqueueProbe(task probeTask, minInterval time.Duration, now time.Time) {
-	key := firstNonEmptyStr(task.authID, task.authIndex)
+	key := firstNonEmptyStr(task.stateKey, task.authID, task.authIndex)
 	if key == "" {
 		return
 	}
@@ -167,13 +200,25 @@ func (e *GuardEngine) probeWorker() {
 		case <-e.rootCtx.Done():
 			return
 		case task := <-e.probeCh:
-			key := firstNonEmptyStr(task.authID, task.authIndex)
+			key := firstNonEmptyStr(task.stateKey, task.authID, task.authIndex)
 			e.mu.Lock()
 			delete(e.enqueued, key)
 			e.inFlight[key] = true
 			e.mu.Unlock()
 
-			_, _ = e.ProbeOne(e.rootCtx, task.authID, task.authIndex, task.trigger)
+			switch {
+			case task.source == sourceECPAACP && task.stateKey == sourceECPAACP+":pool":
+				e.probeACPPool(e.rootCtx, task.trigger)
+				e.mu.Lock()
+				e.ensureRuntimeLocked(key).LastProbeAt = e.now()
+				e.mu.Unlock()
+			case task.source == sourceECPAACP:
+				_, _ = e.ProbeACPAccount(e.rootCtx, strings.TrimPrefix(task.stateKey, sourceECPAACP+":"), task.trigger)
+			case task.source == sourceAgyRelay:
+				_, _ = e.ProbeAgyRelayAccount(e.rootCtx, task.authID, task.authIndex, task.trigger)
+			default:
+				_, _ = e.ProbeOne(e.rootCtx, task.authID, task.authIndex, task.trigger)
+			}
 
 			e.mu.Lock()
 			delete(e.inFlight, key)
@@ -184,7 +229,6 @@ func (e *GuardEngine) probeWorker() {
 
 func (e *GuardEngine) resetTimerLoop() {
 	defer e.wg.Done()
-	// Check immediately on startup in case reset_at passed while CPA was stopped.
 	e.ReconcileDueEnabled(e.rootCtx)
 
 	ticker := time.NewTicker(15 * time.Second)
@@ -199,8 +243,18 @@ func (e *GuardEngine) resetTimerLoop() {
 	}
 }
 
+func (e *GuardEngine) discoverACPRoot(authFiles []cpasdk.HostAuthFileEntry) string {
+	hints := make([]string, 0, len(authFiles))
+	for _, f := range authFiles {
+		if f.Path != "" {
+			hints = append(hints, f.Path)
+		}
+	}
+	return resolveACPRoot(e.cfg.ACPRootDir, hints)
+}
+
 // ReconcileDueEnabled performs zero-network local checks and re-enables accounts
-// whose managed reset window has passed.
+// whose managed reset window has passed (both CPA auth files and ECPA ACP accounts).
 func (e *GuardEngine) ReconcileDueEnabled(ctx context.Context) {
 	records := e.store.ListDisabled()
 	if len(records) == 0 {
@@ -209,35 +263,62 @@ func (e *GuardEngine) ReconcileDueEnabled(ctx context.Context) {
 	now := e.now()
 
 	var authList cpasdk.HostAuthListResponse
-	if err := e.call(cpasdk.MethodHostAuthList, struct{}{}, &authList); err != nil {
-		return
-	}
-	byID := make(map[string]cpasdk.HostAuthFileEntry, len(authList.Files))
-	byName := make(map[string]cpasdk.HostAuthFileEntry, len(authList.Files))
-	for _, f := range authList.Files {
-		if f.ID != "" {
-			byID[f.ID] = f
+	authListed := false
+	byID := make(map[string]cpasdk.HostAuthFileEntry)
+	byName := make(map[string]cpasdk.HostAuthFileEntry)
+
+	ensureAuthList := func() bool {
+		if authListed {
+			return true
 		}
-		if f.Name != "" {
-			byName[f.Name] = f
+		if e.call == nil || e.call(cpasdk.MethodHostAuthList, struct{}{}, &authList) != nil {
+			return false
 		}
+		authListed = true
+		for _, f := range authList.Files {
+			if f.ID != "" {
+				byID[f.ID] = f
+			}
+			if f.Name != "" {
+				byName[f.Name] = f
+			}
+		}
+		return true
 	}
 
 	for _, rec := range records {
 		if ctx.Err() != nil {
 			return
 		}
-		entry, ok := byID[rec.AuthID]
+		src := rec.Source
+		if src == "" {
+			if strings.HasPrefix(rec.AuthID, sourceECPAACP+":") {
+				src = sourceECPAACP
+			} else if strings.HasPrefix(rec.AuthID, sourceAgyRelay+":") {
+				src = sourceAgyRelay
+			} else {
+				src = sourceNative
+			}
+		}
+
+		if src == sourceECPAACP {
+			e.reconcileDueACP(rec, now)
+			continue
+		}
+
+		if !ensureAuthList() {
+			continue
+		}
+		rawID := firstNonEmptyStr(rec.AccountID, strings.TrimPrefix(rec.AuthID, sourceAgyRelay+":"), rec.AuthID)
+		entry, ok := byID[rawID]
 		if !ok && rec.FileName != "" {
 			entry, ok = byName[rec.FileName]
 		}
 		if !ok {
-			// Credential was deleted; clean up managed state.
 			_ = e.store.RemoveDisabled(rec.AuthID)
 			continue
 		}
 		if !entry.Disabled {
-			// User manually re-enabled it early; clean up managed state.
 			_ = e.store.RemoveDisabled(rec.AuthID)
 			e.store.AddEvent(AuditEvent{
 				Time:    now,
@@ -265,11 +346,281 @@ func (e *GuardEngine) ReconcileDueEnabled(ctx context.Context) {
 	}
 }
 
+func (e *GuardEngine) reconcileDueACP(rec ManagedDisabledRecord, now time.Time) {
+	root := firstNonEmptyStr(rec.ACPRoot, e.discoverACPRoot(nil))
+	if root == "" {
+		return
+	}
+	reg, _, err := readACPRegistry(root)
+	if err != nil {
+		return
+	}
+	accID := firstNonEmptyStr(rec.AccountID, strings.TrimPrefix(rec.AuthID, sourceECPAACP+":"))
+	var target *ACPAccount
+	for i := range reg.Accounts {
+		if reg.Accounts[i].ID == accID {
+			target = &reg.Accounts[i]
+			break
+		}
+	}
+	if target == nil {
+		_ = e.store.RemoveDisabled(rec.AuthID)
+		return
+	}
+	if target.isEnabled() {
+		_ = e.store.RemoveDisabled(rec.AuthID)
+		e.store.AddEvent(AuditEvent{
+			Time:    now,
+			Level:   "info",
+			Action:  "manual_enabled_detected",
+			AuthID:  rec.AuthID,
+			Email:   firstNonEmptyStr(target.Email, target.Label),
+			Message: "检测到 ECPA ACP 账号已被手动启用，已移出插件托管禁用列表",
+		})
+		return
+	}
+	if now.Before(rec.EnableAt) {
+		return
+	}
+	if err := setACPAccountEnabled(root, accID, true); err != nil {
+		e.store.AddEvent(AuditEvent{
+			Time:    now,
+			Level:   "error",
+			Action:  "auto_enable_failed",
+			AuthID:  rec.AuthID,
+			Email:   firstNonEmptyStr(target.Email, target.Label),
+			Message: fmt.Sprintf("ECPA ACP 自动启用失败: %v", err),
+		})
+		return
+	}
+	_ = e.store.RemoveDisabled(rec.AuthID)
+	e.store.AddEvent(AuditEvent{
+		Time:    now,
+		Level:   "info",
+		Action:  "auto_enabled",
+		AuthID:  rec.AuthID,
+		Email:   firstNonEmptyStr(target.Email, target.Label),
+		Message: "ECPA ACP 账号重置时间到达，已自动重新启用",
+	})
+	e.logHost("info", "re-enabled ECPA ACP account", map[string]any{
+		"account_id": accID,
+		"email":      target.Email,
+	})
+}
+
+func (e *GuardEngine) probeACPPool(ctx context.Context, trigger string) {
+	var authList cpasdk.HostAuthListResponse
+	if e.call != nil {
+		_ = e.call(cpasdk.MethodHostAuthList, struct{}{}, &authList)
+	}
+	root := e.discoverACPRoot(authList.Files)
+	if root == "" {
+		return
+	}
+	reg, _, err := readACPRegistry(root)
+	if err != nil {
+		return
+	}
+	bridge := readACPBridgeConfig(root)
+	for _, acc := range reg.Accounts {
+		if ctx.Err() != nil {
+			return
+		}
+		if !acc.isSaved() || !acc.isEnabled() {
+			continue
+		}
+		if !bridge.poolEnabled() && acc.ID != reg.Active {
+			continue
+		}
+		stateKey := acpAccountKey(acc.ID)
+		e.mu.Lock()
+		st := e.runtime[stateKey]
+		skip := st != nil && st.CircuitBroken
+		e.mu.Unlock()
+		if skip {
+			continue
+		}
+		_, _ = e.ProbeACPAccount(ctx, acc.ID, trigger)
+	}
+}
+
+func (e *GuardEngine) ProbeACPAccount(ctx context.Context, accountID, trigger string) (*QuotaSnapshot, error) {
+	timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(maxInt(e.cfg.RequestTimeoutSeconds, 20))*time.Second)
+	defer cancel()
+
+	var authList cpasdk.HostAuthListResponse
+	if e.call != nil {
+		_ = e.call(cpasdk.MethodHostAuthList, struct{}{}, &authList)
+	}
+	root := e.discoverACPRoot(authList.Files)
+	if root == "" {
+		return nil, fmt.Errorf("未找到 ECPA ACP 目录（可在插件配置中填写 acp_root_dir）")
+	}
+	reg, _, err := readACPRegistry(root)
+	if err != nil {
+		return nil, err
+	}
+	var target *ACPAccount
+	for i := range reg.Accounts {
+		if reg.Accounts[i].ID == accountID {
+			target = &reg.Accounts[i]
+			break
+		}
+	}
+	if target == nil {
+		return nil, fmt.Errorf("ECPA ACP account %q not found", accountID)
+	}
+	stateKey := acpAccountKey(target.ID)
+	display := firstNonEmptyStr(target.Email, target.Label, target.ID)
+
+	profileDir, isolated := acpAccountProfileDir(root, *target)
+	now := e.now()
+	snap, err := e.agy.FetchQuota(timeoutCtx, e.cfg.AgyBinaryPath, agyExecOptions{
+		ProfileDir: profileDir,
+		Isolated:   isolated,
+		ProxyURL:   target.ProxyURL,
+	}, now)
+	if err != nil {
+		e.recordProbeError(stateKey, trigger, err)
+		e.store.AddEvent(AuditEvent{
+			Time:    now,
+			Level:   "warn",
+			Action:  "probe_failed",
+			AuthID:  stateKey,
+			Email:   display,
+			Message: fmt.Sprintf("[%s] ECPA ACP 额度探测失败（不禁用）: %v", trigger, err),
+		})
+		return nil, err
+	}
+
+	e.recordProbeSuccess(stateKey, trigger, snap, now)
+	decision := evaluateExhaustion(snap, e.cfg, now)
+	if !decision.ShouldDisable {
+		if trigger == "429" {
+			e.store.AddEvent(AuditEvent{
+				Time:    now,
+				Level:   "info",
+				Action:  "429_transient_ignored",
+				AuthID:  stateKey,
+				Email:   display,
+				Message: "ECPA ACP 收到 429 但目标池仍有剩余额度，保持启用不禁用",
+			})
+		}
+		return &snap, nil
+	}
+
+	if !target.isEnabled() {
+		return &snap, nil
+	}
+	enableAt := decision.ResetAt.Add(time.Duration(e.cfg.EnableBufferSeconds) * time.Second)
+	if e.cfg.DryRun {
+		e.store.AddEvent(AuditEvent{
+			Time:    now,
+			Level:   "info",
+			Action:  "dry_run_would_disable",
+			AuthID:  stateKey,
+			Email:   display,
+			Message: fmt.Sprintf("[试运行] ECPA ACP %s 池 %s 限额已达阈值(剩余 %.1f%%)，将禁用至 %s", decision.GroupKey, decision.Reason, decision.RemainingPct, enableAt.Local().Format("2006-01-02 15:04:05")),
+		})
+		return &snap, nil
+	}
+
+	if err := setACPAccountEnabled(root, target.ID, false); err != nil {
+		e.store.AddEvent(AuditEvent{
+			Time:    now,
+			Level:   "error",
+			Action:  "auto_disable_failed",
+			AuthID:  stateKey,
+			Email:   display,
+			Message: fmt.Sprintf("ECPA ACP 自动禁用失败: %v", err),
+		})
+		return &snap, err
+	}
+
+	_ = e.store.SetDisabled(ManagedDisabledRecord{
+		AuthID:       stateKey,
+		Source:       sourceECPAACP,
+		AccountID:    target.ID,
+		ACPRoot:      root,
+		FileName:     "accounts.json#" + target.ID,
+		Email:        display,
+		GroupKey:     decision.GroupKey,
+		Reason:       decision.Reason,
+		DisabledAt:   now,
+		ResetAt:      decision.ResetAt,
+		EnableAt:     enableAt,
+		RemainingPct: decision.RemainingPct,
+	})
+	e.store.AddEvent(AuditEvent{
+		Time:    now,
+		Level:   "warn",
+		Action:  "auto_disabled",
+		AuthID:  stateKey,
+		Email:   display,
+		Message: fmt.Sprintf("ECPA ACP %s 池触发 %s 限额（剩余 %.1f%%），已自动禁用，预计 %s 自动启用", decision.GroupKey, decision.Reason, decision.RemainingPct, enableAt.Local().Format("2006-01-02 15:04:05")),
+	})
+	e.logHost("warn", "auto-disabled ECPA ACP account", map[string]any{
+		"account_id": target.ID,
+		"group":      decision.GroupKey,
+		"reason":     decision.Reason,
+		"enable_at":  enableAt.Format(time.RFC3339),
+	})
+	return &snap, nil
+}
+
+func (e *GuardEngine) ProbeAgyRelayAccount(ctx context.Context, authID, authIndex, trigger string) (*QuotaSnapshot, error) {
+	timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(maxInt(e.cfg.RequestTimeoutSeconds, 20))*time.Second)
+	defer cancel()
+
+	entry, err := e.findHostAuth(authID, authIndex, isAgyRelayProvider)
+	if err != nil {
+		return nil, err
+	}
+	if entry.Disabled || entry.RuntimeOnly || entry.AuthIndex == "" {
+		return nil, nil
+	}
+
+	var doc cpasdk.HostAuthGetResponse
+	if err := e.call(cpasdk.MethodHostAuthGet, cpasdk.HostAuthGetRequest{AuthIndex: entry.AuthIndex}, &doc); err != nil {
+		e.recordProbeError(agyRelayAccountKey(entry.ID), trigger, err)
+		return nil, err
+	}
+	homeDir := extractAgyRelayHome(doc.JSON)
+	stateKey := agyRelayAccountKey(entry.ID)
+	now := e.now()
+	snap, err := e.agy.FetchQuota(timeoutCtx, e.cfg.AgyBinaryPath, agyExecOptions{
+		ProfileDir: homeDir,
+		Isolated:   homeDir != "",
+	}, now)
+	if err != nil {
+		e.recordProbeError(stateKey, trigger, err)
+		e.store.AddEvent(AuditEvent{
+			Time:    now,
+			Level:   "warn",
+			Action:  "probe_failed",
+			AuthID:  stateKey,
+			Email:   entry.Email,
+			Message: fmt.Sprintf("[%s] AgyRelay 额度探测失败（不禁用）: %v", trigger, err),
+		})
+		return nil, err
+	}
+
+	e.recordProbeSuccess(stateKey, trigger, snap, now)
+	return e.applyHostAuthDecision(entry, sourceAgyRelay, stateKey, snap, trigger, now)
+}
+
 func (e *GuardEngine) ProbeOne(ctx context.Context, authID, authIndex, trigger string) (*QuotaSnapshot, error) {
+	if strings.HasPrefix(authID, sourceECPAACP+":") {
+		return e.ProbeACPAccount(ctx, strings.TrimPrefix(authID, sourceECPAACP+":"), trigger)
+	}
+	if strings.HasPrefix(authID, sourceAgyRelay+":") {
+		return e.ProbeAgyRelayAccount(ctx, strings.TrimPrefix(authID, sourceAgyRelay+":"), authIndex, trigger)
+	}
+
 	timeoutCtx, cancel := context.WithTimeout(ctx, time.Duration(e.cfg.RequestTimeoutSeconds)*time.Second)
 	defer cancel()
 
-	entry, err := e.findAntigravityAuth(authID, authIndex)
+	entry, err := e.findHostAuth(authID, authIndex, isAntigravityProvider)
 	if err != nil {
 		return nil, err
 	}
@@ -302,17 +653,11 @@ func (e *GuardEngine) ProbeOne(ctx context.Context, authID, authIndex, trigger s
 		return nil, err
 	}
 
-	e.mu.Lock()
-	st := e.ensureRuntimeLocked(entry.ID)
-	st.LastProbeAt = now
-	st.LastTrigger = trigger
-	st.LastError = ""
-	st.CircuitBroken = false
-	st.CircuitReason = ""
-	snapCopy := snap
-	st.Snapshot = &snapCopy
-	e.mu.Unlock()
+	e.recordProbeSuccess(entry.ID, trigger, snap, now)
+	return e.applyHostAuthDecision(entry, sourceNative, entry.ID, snap, trigger, now)
+}
 
+func (e *GuardEngine) applyHostAuthDecision(entry cpasdk.HostAuthFileEntry, source, stateKey string, snap QuotaSnapshot, trigger string, now time.Time) (*QuotaSnapshot, error) {
 	decision := evaluateExhaustion(snap, e.cfg, now)
 	if !decision.ShouldDisable {
 		if trigger == "429" {
@@ -320,7 +665,7 @@ func (e *GuardEngine) ProbeOne(ctx context.Context, authID, authIndex, trigger s
 				Time:    now,
 				Level:   "info",
 				Action:  "429_transient_ignored",
-				AuthID:  entry.ID,
+				AuthID:  stateKey,
 				Email:   entry.Email,
 				Message: "收到 429 但目标池仍有剩余额度（疑似瞬时限流），保持启用不禁用",
 			})
@@ -334,19 +679,19 @@ func (e *GuardEngine) ProbeOne(ctx context.Context, authID, authIndex, trigger s
 			Time:    now,
 			Level:   "info",
 			Action:  "dry_run_would_disable",
-			AuthID:  entry.ID,
+			AuthID:  stateKey,
 			Email:   entry.Email,
-			Message: fmt.Sprintf("[试运行] %s 池 %s 限额已达阈值(剩余 %.1f%%)，将禁用至 %s", decision.GroupKey, decision.Reason, decision.RemainingPct, enableAt.Format(time.RFC3339)),
+			Message: fmt.Sprintf("[试运行] %s 池 %s 限额已达阈值(剩余 %.1f%%)，将禁用至 %s", decision.GroupKey, decision.Reason, decision.RemainingPct, enableAt.Local().Format("2006-01-02 15:04:05")),
 		})
 		return &snap, nil
 	}
 
-	if err := e.disableCredential(entry, decision, now, enableAt); err != nil {
+	if err := e.disableCredential(entry, source, stateKey, decision, now, enableAt); err != nil {
 		e.store.AddEvent(AuditEvent{
 			Time:    now,
 			Level:   "error",
 			Action:  "auto_disable_failed",
-			AuthID:  entry.ID,
+			AuthID:  stateKey,
 			Email:   entry.Email,
 			Message: fmt.Sprintf("自动禁用失败: %v", err),
 		})
@@ -355,7 +700,7 @@ func (e *GuardEngine) ProbeOne(ctx context.Context, authID, authIndex, trigger s
 	return &snap, nil
 }
 
-func (e *GuardEngine) disableCredential(entry cpasdk.HostAuthFileEntry, decision ExhaustionDecision, now, enableAt time.Time) error {
+func (e *GuardEngine) disableCredential(entry cpasdk.HostAuthFileEntry, source, stateKey string, decision ExhaustionDecision, now, enableAt time.Time) error {
 	var doc cpasdk.HostAuthGetResponse
 	if err := e.call(cpasdk.MethodHostAuthGet, cpasdk.HostAuthGetRequest{AuthIndex: entry.AuthIndex}, &doc); err != nil {
 		return err
@@ -376,7 +721,9 @@ func (e *GuardEngine) disableCredential(entry cpasdk.HostAuthFileEntry, decision
 	}
 
 	rec := ManagedDisabledRecord{
-		AuthID:       entry.ID,
+		AuthID:       stateKey,
+		Source:       source,
+		AccountID:    entry.ID,
 		AuthIndex:    entry.AuthIndex,
 		FileName:     fileName,
 		Email:        entry.Email,
@@ -392,11 +739,12 @@ func (e *GuardEngine) disableCredential(entry cpasdk.HostAuthFileEntry, decision
 		Time:    now,
 		Level:   "warn",
 		Action:  "auto_disabled",
-		AuthID:  entry.ID,
+		AuthID:  stateKey,
 		Email:   entry.Email,
 		Message: fmt.Sprintf("%s 池触发 %s 限额（剩余 %.1f%%），已自动禁用，预计 %s 自动启用", decision.GroupKey, decision.Reason, decision.RemainingPct, enableAt.Local().Format("2006-01-02 15:04:05")),
 	})
 	e.logHost("warn", "auto-disabled antigravity account", map[string]any{
+		"source":    source,
 		"auth_id":   entry.ID,
 		"group":     decision.GroupKey,
 		"reason":    decision.Reason,
@@ -436,7 +784,7 @@ func (e *GuardEngine) enableCredential(ctx context.Context, entry cpasdk.HostAut
 		Time:    now,
 		Level:   "info",
 		Action:  "auto_enabled",
-		AuthID:  entry.ID,
+		AuthID:  stateKey,
 		Email:   entry.Email,
 		Message: reason,
 	})
@@ -447,21 +795,59 @@ func (e *GuardEngine) enableCredential(ctx context.Context, entry cpasdk.HostAut
 	return nil
 }
 
-func (e *GuardEngine) ManualEnable(ctx context.Context, authID string) error {
-	entry, err := e.findAntigravityAuth(authID, authID)
+func (e *GuardEngine) ManualEnable(ctx context.Context, stateKey string) error {
+	if strings.HasPrefix(stateKey, sourceECPAACP+":") {
+		accID := strings.TrimPrefix(stateKey, sourceECPAACP+":")
+		var authList cpasdk.HostAuthListResponse
+		if e.call != nil {
+			_ = e.call(cpasdk.MethodHostAuthList, struct{}{}, &authList)
+		}
+		root := ""
+		if rec, ok := e.store.GetDisabled(stateKey); ok && rec.ACPRoot != "" {
+			root = rec.ACPRoot
+		}
+		if root == "" {
+			root = e.discoverACPRoot(authList.Files)
+		}
+		if root == "" {
+			return fmt.Errorf("未找到 ECPA ACP 目录")
+		}
+		if err := setACPAccountEnabled(root, accID, true); err != nil {
+			return err
+		}
+		_ = e.store.RemoveDisabled(stateKey)
+		e.store.AddEvent(AuditEvent{
+			Time:    e.now(),
+			Level:   "info",
+			Action:  "auto_enabled",
+			AuthID:  stateKey,
+			Message: "手动立即启用 ECPA ACP 账号并移出托管列表",
+		})
+		return nil
+	}
+	if strings.HasPrefix(stateKey, sourceAgyRelay+":") {
+		rawID := strings.TrimPrefix(stateKey, sourceAgyRelay+":")
+		entry, err := e.findHostAuth(rawID, rawID, isAgyRelayProvider)
+		if err != nil {
+			return err
+		}
+		return e.enableCredential(ctx, entry, stateKey, "手动立即启用 AgyRelay 账号并移出托管列表")
+	}
+
+	entry, err := e.findHostAuth(stateKey, stateKey, isAntigravityProvider)
 	if err != nil {
 		return err
 	}
 	return e.enableCredential(ctx, entry, entry.ID, "手动立即启用并移出托管列表")
 }
 
-func (e *GuardEngine) findAntigravityAuth(authID, authIndex string) (cpasdk.HostAuthFileEntry, error) {
+func (e *GuardEngine) findHostAuth(authID, authIndex string, match func(string) bool) (cpasdk.HostAuthFileEntry, error) {
 	var list cpasdk.HostAuthListResponse
 	if err := e.call(cpasdk.MethodHostAuthList, struct{}{}, &list); err != nil {
 		return cpasdk.HostAuthFileEntry{}, err
 	}
 	for _, f := range list.Files {
-		if !isAntigravityProvider(firstNonEmptyStr(f.Provider, f.Type)) {
+		if !match(firstNonEmptyStr(f.Provider, f.Type)) {
 			continue
 		}
 		if (authID != "" && f.ID == authID) || (authIndex != "" && f.AuthIndex == authIndex) || (authID != "" && f.Name == authID) {
@@ -471,11 +857,24 @@ func (e *GuardEngine) findAntigravityAuth(authID, authIndex string) (cpasdk.Host
 	return cpasdk.HostAuthFileEntry{}, fmt.Errorf("antigravity credential not found")
 }
 
-func (e *GuardEngine) recordProbeError(authID, trigger string, err error) {
+func (e *GuardEngine) recordProbeSuccess(stateKey, trigger string, snap QuotaSnapshot, now time.Time) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	st := e.ensureRuntimeLocked(stateKey)
+	st.LastProbeAt = now
+	st.LastTrigger = trigger
+	st.LastError = ""
+	st.CircuitBroken = false
+	st.CircuitReason = ""
+	snapCopy := snap
+	st.Snapshot = &snapCopy
+}
+
+func (e *GuardEngine) recordProbeError(stateKey, trigger string, err error) {
 	now := e.now()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	st := e.ensureRuntimeLocked(authID)
+	st := e.ensureRuntimeLocked(stateKey)
 	st.LastProbeAt = now
 	st.LastTrigger = trigger
 	st.LastError = err.Error()
@@ -485,11 +884,11 @@ func (e *GuardEngine) recordProbeError(authID, trigger string, err error) {
 	}
 }
 
-func (e *GuardEngine) ensureRuntimeLocked(authID string) *AccountRuntimeState {
-	st, ok := e.runtime[authID]
+func (e *GuardEngine) ensureRuntimeLocked(stateKey string) *AccountRuntimeState {
+	st, ok := e.runtime[stateKey]
 	if !ok {
 		st = &AccountRuntimeState{}
-		e.runtime[authID] = st
+		e.runtime[stateKey] = st
 	}
 	return st
 }
@@ -515,6 +914,27 @@ func (e *GuardEngine) modelMatchesWatchGroups(model string) bool {
 func isAntigravityProvider(provider string) bool {
 	p := strings.ToLower(strings.TrimSpace(provider))
 	return p == "antigravity" || p == "anti-gravity"
+}
+
+func isAgyRelayProvider(provider string) bool {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	return p == "agy-relay" || p == "cpa-agy-relay"
+}
+
+func isECPAACPProvider(provider, model string) bool {
+	p := strings.ToLower(strings.TrimSpace(provider))
+	if strings.Contains(p, "ecpa-antigravity-acp") {
+		return true
+	}
+	m := strings.ToLower(strings.TrimSpace(model))
+	return strings.HasPrefix(m, "acp/")
+}
+
+func maxInt(a, b int) int {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 func (e *GuardEngine) logHost(level, msg string, fields map[string]any) {
