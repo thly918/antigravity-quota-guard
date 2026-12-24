@@ -56,9 +56,8 @@ type HostAuthFileEntry struct {
 	RuntimeOnly   bool      `json:"runtime_only,omitempty"`
 	Source        string    `json:"source,omitempty"`
 	Path          string    `json:"path,omitempty"`
-	Email         string    `json:"email,omitempty"`
-	ProjectID     string    `json:"project_id,omitempty"`
-	ModTime       time.Time `json:"modtime,omitempty"`
+	Email         string `json:"email,omitempty"`
+	ProjectID     string `json:"project_id,omitempty"`
 }
 
 type HostAuthListResponse struct {

@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -388,5 +390,44 @@ func TestWireDispatchContracts(t *testing.T) {
 	_ = json.Unmarshal(rawMgmt, &mgmtDecoded)
 	if len(mgmtDecoded["routes"].([]any)) != 3 || len(mgmtDecoded["resources"].([]any)) != 1 {
 		t.Fatalf("unexpected management registration: %s", string(rawMgmt))
+	}
+}
+
+func TestConfigDescriptionsHaveNoHTMLChars(t *testing.T) {
+	for _, f := range configFields() {
+		if strings.ContainsAny(f.Description, "<>&") {
+			t.Fatalf("config field %q description contains HTML-escaped chars: %q", f.Name, f.Description)
+		}
+	}
+}
+
+func TestStatusResponseDiagnosticsAndHostError(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
+
+	// 1. Host error is surfaced rather than silently swallowed.
+	engErr := NewGuardEngine(cfg, func(method string, _ any, _ any) error {
+		if method == cpasdk.MethodHostAuthList {
+			return errors.New("host list boom")
+		}
+		return nil
+	}, nil)
+	stErr := engErr.buildStatusResponse()
+	if stErr.HostError != "host list boom" {
+		t.Fatalf("expected HostError to be surfaced, got %q", stErr.HostError)
+	}
+
+	// 2. Provider summary & runtime_only count are reported cleanly.
+	host := newFakeHost()
+	host.addAccount("ag-1", "idx-1", "ag-1.json", "u1@example.com", "tok", "proj", false)
+	host.files["codex-1"] = cpasdk.HostAuthFileEntry{ID: "codex-1", Name: "c1.json", Provider: "codex"}
+	host.files["ag-rt"] = cpasdk.HostAuthFileEntry{ID: "ag-rt", Name: "rt.json", Provider: "antigravity", RuntimeOnly: true}
+	eng := NewGuardEngine(cfg, host.call, nil)
+	st := eng.buildStatusResponse()
+	if st.TotalAuthFiles != 3 || st.SkippedRuntimeOnly != 1 || len(st.Accounts) != 1 {
+		t.Fatalf("unexpected status summary: total=%d skipped=%d accounts=%d", st.TotalAuthFiles, st.SkippedRuntimeOnly, len(st.Accounts))
+	}
+	if st.ProvidersSummary["codex"] != 1 || st.ProvidersSummary["antigravity"] != 2 {
+		t.Fatalf("unexpected providers summary: %+v", st.ProvidersSummary)
 	}
 }

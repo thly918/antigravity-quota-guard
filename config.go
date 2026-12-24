@@ -97,7 +97,7 @@ func configFields() []cpasdk.ConfigField {
 			Name:        "five_hour_threshold_percent",
 			Type:        cpasdk.ConfigFieldTypeInteger,
 			Default:     0,
-			Description: "5 小时剩余额度 <= 此百分比时自动禁用（0-99，默认 0 表示用尽触发）。",
+			Description: "5 小时剩余额度 ≤ 此百分比时自动禁用（0-99，默认 0 表示用尽触发）。",
 		},
 		{
 			Name:        "disable_on_weekly_exhausted",
@@ -109,7 +109,7 @@ func configFields() []cpasdk.ConfigField {
 			Name:        "weekly_threshold_percent",
 			Type:        cpasdk.ConfigFieldTypeInteger,
 			Default:     0,
-			Description: "周剩余额度 <= 此百分比时自动禁用（0-99，默认 0）。",
+			Description: "周剩余额度 ≤ 此百分比时自动禁用（0-99，默认 0）。",
 		},
 		{
 			Name:        "enable_buffer_seconds",
