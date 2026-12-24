@@ -19,7 +19,7 @@ jobs:
           - { os: linux, arch: amd64, runner: ubuntu-24.04, ext: so }
           - { os: linux, arch: arm64, runner: ubuntu-24.04-arm, ext: so }
           - { os: darwin, arch: amd64, runner: macos-15-intel, ext: dylib }
-          - { os: darwin, arch: arm64, runner: macos-15, ext: dylib }
+          - { os: darwin, arch: arm64, runner: macos-15-intel, ext: dylib, darwin_cross: true }
           - { os: windows, arch: amd64, runner: ubuntu-24.04, ext: dll, triple: x86_64 }
           - { os: windows, arch: arm64, runner: ubuntu-24.04, ext: dll, triple: aarch64 }
     runs-on: ${{ matrix.runner }}
@@ -57,6 +57,9 @@ jobs:
               go vet ./...
               go build -buildvcs=false -trimpath -ldflags="-s -w" -buildmode=c-shared -o "build/$LIB" .
             '
+          elif [ "${{ matrix.darwin_cross }}" = "true" ]; then
+            CGO_CFLAGS="-arch arm64" CGO_LDFLAGS="-arch arm64" \
+              go build -buildvcs=false -trimpath -ldflags="-s -w" -buildmode=c-shared -o "build/$LIB" .
           else
             if [ "$GOOS" = darwin ]; then
               go test -race ./...
@@ -67,6 +70,9 @@ jobs:
           if [ "$GOOS" = windows ]; then
             ${{ matrix.triple }}-w64-mingw32-objdump -p "build/$LIB" > exports.txt
             grep -w cliproxy_plugin_init exports.txt
+          elif [ "${{ matrix.darwin_cross }}" = "true" ]; then
+            lipo -info "build/$LIB" | grep -w arm64
+            nm -gU "build/$LIB" | grep -w _cliproxy_plugin_init
           else
             python3 tests/abi_smoke.py "$PWD/build/$LIB"
           fi
