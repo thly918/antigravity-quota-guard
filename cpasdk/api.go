@@ -96,6 +96,17 @@ type HTTPResponse struct {
 	Body       []byte
 }
 
+// UsageDetail matches sdk/pluginapi.UsageDetail (PascalCase wire fields).
+type UsageDetail struct {
+	InputTokens         int64
+	OutputTokens        int64
+	ReasoningTokens     int64
+	CachedTokens        int64
+	CacheReadTokens     int64
+	CacheCreationTokens int64
+	TotalTokens         int64
+}
+
 // UsageRecord matches sdk/pluginapi.UsageRecord (flat PascalCase wire payload).
 type UsageRecord struct {
 	RequestID       string
@@ -106,9 +117,11 @@ type UsageRecord struct {
 	AuthID          string
 	AuthIndex       string
 	AuthType        string
+	Generate        *bool
 	RequestedAt     time.Time
 	Failed          bool
 	Failure         UsageFailure
+	Detail          UsageDetail
 	ResponseHeaders http.Header
 }
 

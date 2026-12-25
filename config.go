@@ -17,6 +17,7 @@ type Config struct {
 	DisableOnWeeklyExhausted  bool   `yaml:"disable_on_weekly_exhausted" json:"disable_on_weekly_exhausted"`
 	EnableBufferSeconds       int    `yaml:"enable_buffer_seconds" json:"enable_buffer_seconds"`
 	ProbeCooldownSeconds      int    `yaml:"probe_cooldown_seconds" json:"probe_cooldown_seconds"`
+	TriggerOnZeroTokens       bool   `yaml:"trigger_on_zero_tokens" json:"trigger_on_zero_tokens"`
 	ActiveLazyProbe           bool   `yaml:"active_lazy_probe" json:"active_lazy_probe"`
 	LazyProbeIntervalMinutes  int    `yaml:"lazy_probe_interval_minutes" json:"lazy_probe_interval_minutes"`
 	RequestTimeoutSeconds     int    `yaml:"request_timeout_seconds" json:"request_timeout_seconds"`
@@ -35,6 +36,7 @@ func defaultConfig() Config {
 		DisableOnWeeklyExhausted: true,
 		EnableBufferSeconds:      20,
 		ProbeCooldownSeconds:     30,
+		TriggerOnZeroTokens:      true,
 		ActiveLazyProbe:          false,
 		LazyProbeIntervalMinutes: 20,
 		RequestTimeoutSeconds:    15,
@@ -125,7 +127,13 @@ func configFields() []cpasdk.ConfigField {
 			Name:        "probe_cooldown_seconds",
 			Type:        cpasdk.ConfigFieldTypeInteger,
 			Default:     30,
-			Description: "同一账号 429 触发额度确认的最小防抖间隔秒数（5-3600）。",
+			Description: "同一账号触发额度确认的最小防抖间隔秒数（5-3600）。",
+		},
+		{
+			Name:        "trigger_on_zero_tokens",
+			Type:        cpasdk.ConfigFieldTypeBoolean,
+			Default:     true,
+			Description: "当 AgyRelay/反重力 返回 HTTP 200 但 0 Token（如 CLI 将 Individual quota reached 当普通文本返回）时，自动触发单次额度确认并禁用。",
 		},
 		{
 			Name:        "active_lazy_probe",

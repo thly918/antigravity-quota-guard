@@ -3,6 +3,8 @@ package main
 import (
 	"context"
 	"fmt"
+	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -42,10 +44,11 @@ type GuardEngine struct {
 
 	probeCh chan probeTask
 
-	mu       sync.Mutex
-	runtime  map[string]*AccountRuntimeState // keyed by stateKey
-	inFlight map[string]bool
-	enqueued map[string]bool
+	mu            sync.Mutex
+	runtime       map[string]*AccountRuntimeState // keyed by canonical stateKey
+	lastTriggerAt map[string]time.Time            // keyed by debounce key
+	inFlight      map[string]bool
+	enqueued      map[string]bool
 }
 
 func NewGuardEngine(cfg Config, call hostCaller, nowFn func() time.Time) *GuardEngine {
@@ -54,17 +57,18 @@ func NewGuardEngine(cfg Config, call hostCaller, nowFn func() time.Time) *GuardE
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	return &GuardEngine{
-		cfg:        cfg,
-		call:       call,
-		nowFn:      nowFn,
-		store:      NewStateStore(cfg.StateFile),
-		agy:        &agyRunner{},
-		rootCtx:    ctx,
-		rootCancel: cancel,
-		probeCh:    make(chan probeTask, 64),
-		runtime:    make(map[string]*AccountRuntimeState),
-		inFlight:   make(map[string]bool),
-		enqueued:   make(map[string]bool),
+		cfg:           cfg,
+		call:          call,
+		nowFn:         nowFn,
+		store:         NewStateStore(cfg.StateFile),
+		agy:           &agyRunner{},
+		rootCtx:       ctx,
+		rootCancel:    cancel,
+		probeCh:       make(chan probeTask, 64),
+		runtime:       make(map[string]*AccountRuntimeState),
+		lastTriggerAt: make(map[string]time.Time),
+		inFlight:      make(map[string]bool),
+		enqueued:      make(map[string]bool),
 	}
 }
 
@@ -99,36 +103,58 @@ func (e *GuardEngine) HandleUsage(rec cpasdk.UsageRecord) {
 	if !e.cfg.Enabled {
 		return
 	}
-	now := e.now()
-	is429 := rec.Failed && rec.Failure.StatusCode == 429
-	if !is429 && !(e.cfg.ActiveLazyProbe && !rec.Failed) {
+	// Skip non-generation requests such as count_tokens.
+	if rec.Generate != nil && !*rec.Generate {
 		return
 	}
 
-	trigger := "lazy"
-	minInterval := time.Duration(e.cfg.LazyProbeIntervalMinutes) * time.Minute
-	if is429 {
+	now := e.now()
+	cooldown := time.Duration(e.cfg.ProbeCooldownSeconds) * time.Second
+	lazyInterval := time.Duration(e.cfg.LazyProbeIntervalMinutes) * time.Minute
+
+	isACP := isECPAACPProvider(rec.Provider, rec.Model)
+	isRelay := !isACP && isAgyRelayProvider(rec.Provider)
+	isNative := !isACP && !isRelay && isAntigravityProvider(rec.Provider)
+	if !isACP && !isRelay && !isNative {
+		return
+	}
+
+	bareModel := strings.ToLower(strings.TrimSpace(rec.Model))
+	bareModel = strings.TrimPrefix(bareModel, "acp/")
+	bareModel = strings.TrimPrefix(bareModel, "agy-relay/")
+	if !e.modelMatchesWatchGroups(bareModel) {
+		return
+	}
+
+	trigger := ""
+	minInterval := cooldown
+	switch {
+	case rec.Failed && rec.Failure.StatusCode == 429:
 		trigger = "429"
-		minInterval = time.Duration(e.cfg.ProbeCooldownSeconds) * time.Second
+	case rec.Failed && looksLikeQuotaError(rec.Failure.Body):
+		trigger = "error_quota"
+	case limitHeadersExhausted(rec.ResponseHeaders, e.cfg):
+		trigger = "limit_header"
+	case e.cfg.TriggerOnZeroTokens && !rec.Failed && (isRelay || isNative) && isZeroTokenRecord(rec):
+		// agy CLI / cpa-agy-relay may return "Individual quota reached... Resets in ..."
+		// as a 200 OK assistant message with 0 input/output/total tokens.
+		trigger = "zero_token"
+	case e.cfg.ActiveLazyProbe && !rec.Failed:
+		trigger = "lazy"
+		minInterval = lazyInterval
+	default:
+		return
 	}
 
 	switch {
-	case isECPAACPProvider(rec.Provider, rec.Model):
-		bareModel := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(rec.Model)), "acp/")
-		if !e.modelMatchesWatchGroups(bareModel) {
-			return
-		}
+	case isACP:
 		e.maybeEnqueueProbe(probeTask{
 			source:   sourceECPAACP,
 			stateKey: sourceECPAACP + ":pool",
 			trigger:  trigger,
 		}, minInterval, now)
 
-	case isAgyRelayProvider(rec.Provider):
-		bareModel := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(rec.Model)), "agy-relay/")
-		if !e.modelMatchesWatchGroups(bareModel) {
-			return
-		}
+	case isRelay:
 		id := firstNonEmptyStr(rec.AuthID, rec.AuthIndex)
 		if id == "" {
 			return
@@ -141,10 +167,7 @@ func (e *GuardEngine) HandleUsage(rec cpasdk.UsageRecord) {
 			trigger:   trigger,
 		}, minInterval, now)
 
-	case isAntigravityProvider(rec.Provider):
-		if !e.modelMatchesWatchGroups(rec.Model) {
-			return
-		}
+	case isNative:
 		id := firstNonEmptyStr(rec.AuthID, rec.AuthIndex)
 		if id == "" {
 			return
@@ -166,22 +189,20 @@ func (e *GuardEngine) maybeEnqueueProbe(task probeTask, minInterval time.Duratio
 	}
 
 	e.mu.Lock()
-	st := e.runtime[key]
-	if st != nil {
-		if st.CircuitBroken {
-			e.mu.Unlock()
-			return
-		}
-		if !st.LastProbeAt.IsZero() && now.Sub(st.LastProbeAt) < minInterval {
-			e.mu.Unlock()
-			return
-		}
+	if st := e.runtime[key]; st != nil && st.CircuitBroken {
+		e.mu.Unlock()
+		return
+	}
+	if lastAt, ok := e.lastTriggerAt[key]; ok && now.Sub(lastAt) < minInterval {
+		e.mu.Unlock()
+		return
 	}
 	if e.inFlight[key] || e.enqueued[key] {
 		e.mu.Unlock()
 		return
 	}
 	e.enqueued[key] = true
+	e.lastTriggerAt[key] = now
 	e.mu.Unlock()
 
 	select {
@@ -660,14 +681,14 @@ func (e *GuardEngine) ProbeOne(ctx context.Context, authID, authIndex, trigger s
 func (e *GuardEngine) applyHostAuthDecision(entry cpasdk.HostAuthFileEntry, source, stateKey string, snap QuotaSnapshot, trigger string, now time.Time) (*QuotaSnapshot, error) {
 	decision := evaluateExhaustion(snap, e.cfg, now)
 	if !decision.ShouldDisable {
-		if trigger == "429" {
+		if trigger == "429" || trigger == "error_quota" || trigger == "zero_token" || trigger == "limit_header" {
 			e.store.AddEvent(AuditEvent{
 				Time:    now,
 				Level:   "info",
-				Action:  "429_transient_ignored",
+				Action:  trigger + "_transient_ignored",
 				AuthID:  stateKey,
 				Email:   entry.Email,
-				Message: "收到 429 但目标池仍有剩余额度（疑似瞬时限流），保持启用不禁用",
+				Message: fmt.Sprintf("[%s] 触发额度确认但目标池仍有剩余额度，保持启用不禁用", trigger),
 			})
 		}
 		return &snap, nil
@@ -928,6 +949,74 @@ func isECPAACPProvider(provider, model string) bool {
 	}
 	m := strings.ToLower(strings.TrimSpace(model))
 	return strings.HasPrefix(m, "acp/")
+}
+
+func isZeroTokenRecord(rec cpasdk.UsageRecord) bool {
+	return rec.Detail.TotalTokens == 0 &&
+		rec.Detail.InputTokens == 0 &&
+		rec.Detail.OutputTokens == 0 &&
+		rec.Detail.ReasoningTokens == 0 &&
+		rec.Detail.CacheReadTokens == 0 &&
+		rec.Detail.CacheCreationTokens == 0
+}
+
+func looksLikeQuotaError(body string) bool {
+	lower := strings.ToLower(strings.TrimSpace(body))
+	if lower == "" {
+		return false
+	}
+	for _, needle := range []string{
+		"individual quota reached",
+		"quota reached",
+		"quota exceeded",
+		"resource_exhausted",
+		"rate limit",
+		"too many requests",
+		"resets in ",
+		"upgrade your subscription",
+	} {
+		if strings.Contains(lower, needle) {
+			return true
+		}
+	}
+	return false
+}
+
+func limitHeadersExhausted(h http.Header, cfg Config) bool {
+	if len(h) == 0 {
+		return false
+	}
+	groupHeader := strings.TrimSpace(h.Get("X-AGY-Limit-Group"))
+	if groupHeader != "" && cfg.WatchGroups != "all" {
+		if normalizeGroupKey(groupHeader) != cfg.WatchGroups {
+			return false
+		}
+	}
+	if pct, ok := parsePercentHeader(h.Get("X-AGY-Limit-5h-Remaining")); ok {
+		if pct <= float64(cfg.FiveHourThresholdPercent)+1e-9 {
+			return true
+		}
+	}
+	if cfg.DisableOnWeeklyExhausted {
+		if pct, ok := parsePercentHeader(h.Get("X-AGY-Limit-Weekly-Remaining")); ok {
+			if pct <= float64(cfg.WeeklyThresholdPercent)+1e-9 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parsePercentHeader(raw string) (float64, bool) {
+	s := strings.TrimSpace(strings.TrimSuffix(strings.TrimSpace(raw), "%"))
+	if s == "" {
+		return 0, false
+	}
+	v, err := strconv.ParseFloat(s, 64)
+	if err != nil {
+		return 0, false
+	}
+	return v, true
 }
 
 func maxInt(a, b int) int {

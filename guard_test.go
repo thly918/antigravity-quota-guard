@@ -660,3 +660,138 @@ func TestAgyRelayProbeDisableAndReenable(t *testing.T) {
 		t.Fatalf("expected agy-relay credential to be re-enabled after weekly reset")
 	}
 }
+
+func TestZeroToken200TriggersProbeAndAutoDisablesAgyRelay(t *testing.T) {
+	tmp := t.TempDir()
+	relayHome := filepath.Join(tmp, "relay-home")
+	if err := os.MkdirAll(relayHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 25, 1, 11, 9, 0, time.UTC)
+	resetAt := now.Add(4*time.Hour + 25*time.Minute)
+	usageOut := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","name":"Five Hour Limit Remaining","remaining_fraction":0,"reset_time":"` + resetAt.Format(time.RFC3339) + `"},{"window":"weekly","name":"Weekly Limit Remaining","remaining_fraction":0.737,"reset_time":"` + now.Add(48*time.Hour).Format(time.RFC3339) + `"}]}]}}}`
+	agyBin := writeFakeAgyScript(t, tmp, usageOut, "")
+
+	host := newFakeHost()
+	host.files["agy-relay-gongzhu2b@gmail.com.json"] = cpasdk.HostAuthFileEntry{
+		ID:        "agy-relay-gongzhu2b@gmail.com.json",
+		AuthIndex: "4c4b55951c7442bb",
+		Name:      "agy-relay-gongzhu2b@gmail.com.json",
+		Type:      "agy-relay",
+		Provider:  "agy-relay",
+		Email:     "gongzhu2b@gmail.com",
+		Disabled:  false,
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"type":     "agy-relay",
+		"email":    "gongzhu2b@gmail.com",
+		"home":     relayHome,
+		"disabled": false,
+	})
+	host.rawJSON["4c4b55951c7442bb"] = raw
+
+	cfg := defaultConfig()
+	cfg.StateFile = filepath.Join(tmp, "state.json")
+	cfg.AgyBinaryPath = agyBin
+
+	eng := NewGuardEngine(cfg, host.call, func() time.Time { return now })
+	eng.Start()
+	defer eng.Stop()
+
+	// Exact real-world failure shape from cpa-agy-relay when agy returns
+	// "Individual quota reached. Please upgrade your subscription... Resets in 4h9m19s."
+	// as 200 OK assistant text with 0 tokens.
+	genTrue := true
+	eng.HandleUsage(cpasdk.UsageRecord{
+		Provider:  "agy-relay",
+		Model:     "agy-relay/gemini-4-neon",
+		AuthIndex: "4c4b55951c7442bb",
+		Generate:  &genTrue,
+		Failed:    false,
+		Failure:   cpasdk.UsageFailure{StatusCode: 200},
+		Detail:    cpasdk.UsageDetail{InputTokens: 0, OutputTokens: 0, TotalTokens: 0},
+	})
+
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		host.mu.Lock()
+		dis := host.files["agy-relay-gongzhu2b@gmail.com.json"].Disabled
+		host.mu.Unlock()
+		if dis {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	host.mu.Lock()
+	dis := host.files["agy-relay-gongzhu2b@gmail.com.json"].Disabled
+	host.mu.Unlock()
+	if !dis {
+		t.Fatalf("expected 0-token 200 OK agy-relay turn to trigger probe and auto-disable")
+	}
+}
+
+func TestZeroTokenNonGenerationSkipped(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
+	eng := NewGuardEngine(cfg, newFakeHost().call, nil)
+
+	genFalse := false
+	eng.HandleUsage(cpasdk.UsageRecord{
+		Provider:  "agy-relay",
+		Model:     "agy-relay/gemini-4-neon",
+		AuthIndex: "idx-1",
+		Generate:  &genFalse,
+		Failed:    false,
+		Detail:    cpasdk.UsageDetail{},
+	})
+	if len(eng.probeCh) != 0 {
+		t.Fatalf("expected Generate=false (count_tokens) not to enqueue probe")
+	}
+}
+
+func TestQuotaErrorBodyAndLimitHeadersTrigger(t *testing.T) {
+	cfg := defaultConfig()
+	cfg.StateFile = filepath.Join(t.TempDir(), "state.json")
+	now := time.Date(2026, 12, 25, 1, 0, 0, 0, time.UTC)
+	eng := NewGuardEngine(cfg, newFakeHost().call, func() time.Time { return now })
+
+	// 1. Non-429 error body containing quota message should trigger probe.
+	eng.HandleUsage(cpasdk.UsageRecord{
+		Provider:  "agy-relay",
+		Model:     "agy-relay/gemini-4-neon",
+		AuthID:    "acc-err",
+		Failed:    true,
+		Failure:   cpasdk.UsageFailure{StatusCode: 502, Body: "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h9m19s."},
+	})
+	select {
+	case task := <-eng.probeCh:
+		if task.trigger != "error_quota" {
+			t.Fatalf("expected trigger=error_quota, got %q", task.trigger)
+		}
+	default:
+		t.Fatalf("expected error_quota task to be enqueued")
+	}
+
+	// 2. X-AGY-Limit-5h-Remaining: 0.0% header should trigger probe even with non-zero tokens.
+	eng.HandleUsage(cpasdk.UsageRecord{
+		Provider: "agy-relay",
+		Model:    "agy-relay/gemini-4-neon",
+		AuthID:   "acc-hdr",
+		Failed:   false,
+		Detail:   cpasdk.UsageDetail{InputTokens: 1000, OutputTokens: 100, TotalTokens: 1100},
+		ResponseHeaders: http.Header{
+			"X-Agy-Limit-Group":        {"Gemini Models"},
+			"X-Agy-Limit-5h-Remaining": {"0.0%"},
+		},
+	})
+	select {
+	case task := <-eng.probeCh:
+		if task.trigger != "limit_header" {
+			t.Fatalf("expected trigger=limit_header, got %q", task.trigger)
+		}
+	default:
+		t.Fatalf("expected limit_header task to be enqueued")
+	}
+}

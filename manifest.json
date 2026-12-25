@@ -1,7 +1,7 @@
 {
   "id": "antigravity-quota-guard",
   "name": "Antigravity Quota Guard",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "abi_version": 1,
   "schema_version": 6,
   "capabilities": ["usage_plugin", "management_api"],

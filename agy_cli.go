@@ -83,6 +83,7 @@ func resolveAgyBinary(configured string) (string, error) {
 		candidates = append(candidates,
 			"/opt/ecpa/agy",
 			"/opt/ecpa/agy-host/agy",
+			"/data/agy-relay-bin/agy",
 			"/usr/local/bin/agy",
 			"/usr/bin/agy",
 			"/opt/homebrew/bin/agy",
