@@ -27,8 +27,13 @@ func managementRoutes() cpasdk.ManagementRegisterResponse {
 			},
 			{
 				Method:      http.MethodPost,
+				Path:        managementPrefix + "/check-all",
+				Description: "Run a staggered quota probe across all currently enabled Antigravity accounts.",
+			},
+			{
+				Method:      http.MethodPost,
 				Path:        managementPrefix + "/enable",
-				Description: "Manually re-enable an auto-disabled Antigravity credential.",
+				Description: "Manually enable an auto-disabled or manually-disabled Antigravity credential.",
 			},
 		},
 		Resources: []cpasdk.ResourceRouteDescriptor{
@@ -121,6 +126,17 @@ func handleManagement(engine *GuardEngine, req cpasdk.ManagementRequest) cpasdk.
 			return jsonResp(http.StatusBadGateway, map[string]string{"error": err.Error()})
 		}
 		return jsonResp(http.StatusOK, map[string]any{"ok": true, "snapshot": snap})
+	}
+
+	if method == http.MethodPost && matchesManagementSubpath(req.Path, "/check-all") {
+		if engine == nil {
+			return jsonResp(http.StatusServiceUnavailable, map[string]string{"error": "plugin not initialized"})
+		}
+		summary, err := engine.ProbeAllEnabled(engine.rootCtx, "manual_all", 1500*time.Millisecond)
+		if err != nil {
+			return jsonResp(http.StatusBadGateway, map[string]any{"error": err.Error(), "summary": summary})
+		}
+		return jsonResp(http.StatusOK, map[string]any{"ok": true, "summary": summary})
 	}
 
 	if method == http.MethodPost && matchesManagementSubpath(req.Path, "/enable") {
@@ -337,6 +353,7 @@ const dashboardHTML = `<!doctype html>
   .b-relay { background:rgba(167,139,250,.16); color:var(--relay); }
   .b-native { background:rgba(148,163,184,.16); color:var(--muted); }
   .muted { color:var(--muted); font-size:12px; }
+  .ops { display:flex; gap:6px; flex-wrap:wrap; }
   .log { max-height:260px; overflow:auto; font-family:ui-monospace,SFMono-Regular,Menlo,monospace; font-size:12px; }
   .log div { padding:4px 0; border-bottom:1px dashed var(--border); word-break:break-word; }
 </style>
@@ -348,6 +365,7 @@ const dashboardHTML = `<!doctype html>
   <form id="authForm" class="bar">
     <input id="key" class="hidden" type="password" placeholder="管理密钥 / Management key" autocomplete="off" />
     <button id="refreshBtn" type="submit">刷新 / Refresh</button>
+    <button id="checkAllBtn" class="sec" type="button">初始化检测全部启用账号</button>
     <button id="toggleKeyBtn" class="sec" type="button">手动密钥</button>
     <span id="meta" class="muted"></span>
   </form>
@@ -368,6 +386,7 @@ const dashboardHTML = `<!doctype html>
 const API = '/v0/management/plugins/antigravity-quota-guard';
 const keyInput = document.getElementById('key');
 const refreshBtn = document.getElementById('refreshBtn');
+const checkAllBtn = document.getElementById('checkAllBtn');
 const toggleKeyBtn = document.getElementById('toggleKeyBtn');
 const noticeEl = document.getElementById('notice');
 const envEl = document.getElementById('envInfo');
@@ -487,7 +506,10 @@ async function load(manual) {
           if (g.weekly) parts.push('周: ' + g.weekly.remaining_percent + '%');
           tdQ.appendChild(el('div', null, parts.join(' / ')));
           const rst = (g.five_hour && g.five_hour.reset_at) || (g.weekly && g.weekly.reset_at);
-          if (rst) tdQ.appendChild(el('div', { className: 'muted' }, '重置: ' + new Date(rst).toLocaleString()));
+          if (rst && !rst.startsWith('1970-01-01')) tdQ.appendChild(el('div', { className: 'muted' }, '重置: ' + new Date(rst).toLocaleString()));
+          if (a.runtime && a.runtime.last_probe_at) {
+            tdQ.appendChild(el('div', { className: 'muted' }, '检测于 ' + new Date(a.runtime.last_probe_at).toLocaleTimeString()));
+          }
         } else {
           tdQ.appendChild(el('span', { className: 'muted' }, '尚未触发探测'));
         }
@@ -499,17 +521,16 @@ async function load(manual) {
         tr.appendChild(el('td', null, a.managed_disabled ? new Date(a.managed_disabled.enable_at).toLocaleString() : '-'));
 
         const tdOp = el('td');
-        if (a.managed_disabled) {
-          const b = el('button', { type: 'button' }, '立即启用');
-          b.addEventListener('click', () => postAction('/enable', { auth_id: a.auth_id }, b));
-          tdOp.appendChild(b);
-        } else if (!a.disabled) {
-          const b = el('button', { type: 'button', className: 'sec' }, '单号检测');
-          b.addEventListener('click', () => postAction('/check', { auth_id: a.auth_id }, b));
-          tdOp.appendChild(b);
-        } else {
-          tdOp.textContent = '-';
+        const opsWrap = el('div', { className: 'ops' });
+        if (a.managed_disabled || a.disabled) {
+          const enBtn = el('button', { type: 'button' }, '立即启用');
+          enBtn.addEventListener('click', () => postAction('/enable', { auth_id: a.auth_id }, enBtn));
+          opsWrap.appendChild(enBtn);
         }
+        const chkBtn = el('button', { type: 'button', className: 'sec' }, '单号检测');
+        chkBtn.addEventListener('click', () => postAction('/check', { auth_id: a.auth_id }, chkBtn));
+        opsWrap.appendChild(chkBtn);
+        tdOp.appendChild(opsWrap);
         tr.appendChild(tdOp);
         tbody.appendChild(tr);
       });
@@ -539,6 +560,8 @@ async function postAction(path, payload, btn) {
     try { data = JSON.parse(text); } catch (_) {}
     if (!r.ok) {
       showNotice('操作失败（HTTP ' + r.status + '）：' + (data.error || text), 'err');
+    } else if (path === '/check-all' && data.summary) {
+      showNotice('错峰初始化检测完成：成功 ' + data.summary.probed + ' 个，失败 ' + data.summary.failed + ' 个，跳过禁用 ' + data.summary.skipped + ' 个。', data.summary.failed ? 'err' : 'ok');
     } else {
       showNotice('操作成功', 'ok');
     }
@@ -551,6 +574,7 @@ async function postAction(path, payload, btn) {
   }
 }
 document.getElementById('authForm').addEventListener('submit', e => { e.preventDefault(); load(true); });
+checkAllBtn.addEventListener('click', () => postAction('/check-all', {}, checkAllBtn));
 toggleKeyBtn.addEventListener('click', () => { keyInput.classList.toggle('hidden'); if (!keyInput.classList.contains('hidden')) keyInput.focus(); });
 load(false);
 </script>

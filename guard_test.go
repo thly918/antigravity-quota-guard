@@ -390,7 +390,7 @@ func TestWireDispatchContracts(t *testing.T) {
 	rawMgmt, _ := json.Marshal(mgmt)
 	var mgmtDecoded map[string]any
 	_ = json.Unmarshal(rawMgmt, &mgmtDecoded)
-	if len(mgmtDecoded["routes"].([]any)) != 3 || len(mgmtDecoded["resources"].([]any)) != 1 {
+	if len(mgmtDecoded["routes"].([]any)) != 4 || len(mgmtDecoded["resources"].([]any)) != 1 {
 		t.Fatalf("unexpected management registration: %s", string(rawMgmt))
 	}
 }
@@ -793,5 +793,119 @@ func TestQuotaErrorBodyAndLimitHeadersTrigger(t *testing.T) {
 		}
 	default:
 		t.Fatalf("expected limit_header task to be enqueued")
+	}
+}
+
+func TestStartupInitializationAndStatePersistence(t *testing.T) {
+	tmp := t.TempDir()
+	statePath := filepath.Join(tmp, "nested", "state.json")
+	now := time.Date(2026, 12, 25, 2, 0, 0, 0, time.UTC)
+
+	host := newFakeHost()
+	host.addAccount("ag-init", "idx-init", "ag-init.json", "init@example.com", "tok", "proj", false)
+	host.httpBody, _ = json.Marshal(map[string]any{
+		"groups": []any{
+			map[string]any{
+				"displayName": "Gemini Models",
+				"buckets": []any{
+					map[string]any{"displayName": "Five Hour Limit Remaining", "remainingFraction": 0.85, "resetTime": now.Add(4 * time.Hour).Format(time.RFC3339)},
+				},
+			},
+		},
+	})
+
+	cfg := defaultConfig()
+	cfg.StateFile = statePath
+	cfg.ProbeOnStartup = true
+
+	eng1 := NewGuardEngine(cfg, host.call, func() time.Time { return now })
+	eng1.Start()
+	deadline := time.Now().Add(3 * time.Second)
+	for time.Now().Before(deadline) {
+		st := eng1.buildStatusResponse()
+		if len(st.Accounts) == 1 && st.Accounts[0].Runtime != nil && st.Accounts[0].Runtime.Snapshot != nil {
+			break
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	eng1.Stop()
+
+	if _, err := os.Stat(statePath); err != nil {
+		t.Fatalf("expected state file to be created on startup: %v", err)
+	}
+
+	// Restart into a new engine: persisted snapshot and startup event must survive.
+	eng2 := NewGuardEngine(cfg, host.call, func() time.Time { return now.Add(time.Minute) })
+	st2 := eng2.buildStatusResponse()
+	if len(st2.Accounts) != 1 || st2.Accounts[0].Runtime == nil || st2.Accounts[0].Runtime.Snapshot == nil {
+		t.Fatalf("expected persisted runtime snapshot to hydrate after restart")
+	}
+	if st2.Accounts[0].Runtime.Snapshot.Groups["gemini"].FiveHour.RemainingPercent != 85 {
+		t.Fatalf("unexpected hydrated 5h percent: %+v", st2.Accounts[0].Runtime.Snapshot.Groups["gemini"].FiveHour)
+	}
+	hasInitEvent := false
+	for _, ev := range st2.Events {
+		if ev.Action == "startup_initialized" {
+			hasInitEvent = true
+			break
+		}
+	}
+	if !hasInitEvent {
+		t.Fatalf("expected startup_initialized audit event to be persisted, got %+v", st2.Events)
+	}
+}
+
+func TestManualEnableAndManualProbeForManuallyDisabledAccount(t *testing.T) {
+	tmp := t.TempDir()
+	relayHome := filepath.Join(tmp, "relay-home")
+	if err := os.MkdirAll(relayHome, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Date(2026, 12, 25, 2, 0, 0, 0, time.UTC)
+	usageOut := `{"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"window":"5h","name":"Five Hour Limit Remaining","remaining_fraction":1.0,"reset_time":"` + now.Add(5*time.Hour).Format(time.RFC3339) + `"}]}]}}}`
+	agyBin := writeFakeAgyScript(t, tmp, usageOut, "")
+
+	host := newFakeHost()
+	host.files["relay-manual"] = cpasdk.HostAuthFileEntry{
+		ID:        "relay-manual",
+		AuthIndex: "idx-rm",
+		Name:      "agy-relay-manual.json",
+		Type:      "agy-relay",
+		Provider:  "agy-relay",
+		Email:     "manual@example.com",
+		Disabled:  true, // Manually disabled outside plugin
+	}
+	raw, _ := json.Marshal(map[string]any{
+		"type":     "agy-relay",
+		"email":    "manual@example.com",
+		"home":     relayHome,
+		"disabled": true,
+	})
+	host.rawJSON["idx-rm"] = raw
+
+	cfg := defaultConfig()
+	cfg.StateFile = filepath.Join(tmp, "state.json")
+	cfg.AgyBinaryPath = agyBin
+	eng := NewGuardEngine(cfg, host.call, func() time.Time { return now })
+
+	// 1. Manual probe on a manually disabled account refreshes quota without altering disabled state.
+	snap, err := eng.ProbeOne(context.Background(), agyRelayAccountKey("relay-manual"), "idx-rm", "manual")
+	if err != nil || snap == nil {
+		t.Fatalf("expected manual probe on disabled account to succeed, got snap=%v err=%v", snap, err)
+	}
+	if !host.files["relay-manual"].Disabled {
+		t.Fatalf("manual probe must not auto-enable a manually disabled account")
+	}
+
+	// 2. ManualEnable from plugin dashboard re-enables the manually disabled account and resets cooldown.
+	if err := eng.ManualEnable(context.Background(), agyRelayAccountKey("relay-manual")); err != nil {
+		t.Fatalf("ManualEnable failed for manually disabled account: %v", err)
+	}
+	if host.files["relay-manual"].Disabled {
+		t.Fatalf("expected manually disabled account to be re-enabled via plugin ManualEnable")
+	}
+	if host.resetCooldownCalls != 1 {
+		t.Fatalf("expected reset_cooldown to be called, got %d", host.resetCooldownCalls)
 	}
 }

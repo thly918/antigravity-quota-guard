@@ -124,7 +124,7 @@ def main():
         assert len(reg["metadata"]["ConfigFields"]) >= 5
 
         mgmt = invoke(plugin_api, "management.register", {})
-        assert len(mgmt["routes"]) == 3, mgmt
+        assert len(mgmt["routes"]) == 4, mgmt
         assert len(mgmt["resources"]) == 1, mgmt
 
         status = invoke(

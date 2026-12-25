@@ -56,16 +56,22 @@ func NewGuardEngine(cfg Config, call hostCaller, nowFn func() time.Time) *GuardE
 		nowFn = func() time.Time { return time.Now().UTC() }
 	}
 	ctx, cancel := context.WithCancel(context.Background())
+	store := NewStateStore(cfg.StateFile)
+	hydrated := make(map[string]*AccountRuntimeState)
+	for k, v := range store.RuntimeSnapshot() {
+		vCopy := v
+		hydrated[k] = &vCopy
+	}
 	return &GuardEngine{
 		cfg:           cfg,
 		call:          call,
 		nowFn:         nowFn,
-		store:         NewStateStore(cfg.StateFile),
+		store:         store,
 		agy:           &agyRunner{},
 		rootCtx:       ctx,
 		rootCancel:    cancel,
 		probeCh:       make(chan probeTask, 64),
-		runtime:       make(map[string]*AccountRuntimeState),
+		runtime:       hydrated,
 		lastTriggerAt: make(map[string]time.Time),
 		inFlight:      make(map[string]bool),
 		enqueued:      make(map[string]bool),
@@ -80,14 +86,199 @@ func (e *GuardEngine) Start() {
 		"version":                    pluginVersion,
 		"watch_groups":               e.cfg.WatchGroups,
 		"disable_on_weekly":          e.cfg.DisableOnWeeklyExhausted,
+		"trigger_on_zero_tokens":     e.cfg.TriggerOnZeroTokens,
+		"probe_on_startup":           e.cfg.ProbeOnStartup,
 		"active_lazy_probe":          e.cfg.ActiveLazyProbe,
 		"dry_run":                    e.cfg.DryRun,
 		"managed_disabled_on_launch": len(e.store.ListDisabled()),
 	})
 
-	e.wg.Add(2)
+	e.wg.Add(3)
+	go e.initializeOnStart()
 	go e.probeWorker()
 	go e.resetTimerLoop()
+}
+
+func (e *GuardEngine) initializeOnStart() {
+	defer e.wg.Done()
+	now := e.now()
+
+	if err := e.store.EnsureInitialized(); err != nil {
+		e.store.AddEvent(AuditEvent{
+			Time:    now,
+			Level:   "warn",
+			Action:  "init_warning",
+			Message: fmt.Sprintf("状态文件初始化失败（重启后托管计时可能丢失）: %v", err),
+		})
+	}
+
+	var list cpasdk.HostAuthListResponse
+	if e.call != nil {
+		_ = e.call(cpasdk.MethodHostAuthList, struct{}{}, &list)
+	}
+	acpRoot := e.discoverACPRoot(list.Files)
+	acpCount := 0
+	if acpRoot != "" {
+		if reg, _, err := readACPRegistry(acpRoot); err == nil {
+			for _, acc := range reg.Accounts {
+				if acc.isSaved() {
+					acpCount++
+				}
+			}
+		}
+	}
+	relayCount := 0
+	nativeCount := 0
+	for _, f := range list.Files {
+		if f.RuntimeOnly {
+			continue
+		}
+		prov := firstNonEmptyStr(f.Provider, f.Type)
+		if isAgyRelayProvider(prov) {
+			relayCount++
+		} else if isAntigravityProvider(prov) {
+			nativeCount++
+		}
+	}
+
+	agyInfo := "未检测"
+	if acpCount > 0 || relayCount > 0 || e.cfg.AgyBinaryPath != "" {
+		inspectCtx, cancel := context.WithTimeout(e.rootCtx, 5*time.Second)
+		bin, ver, _, err := e.agy.inspect(inspectCtx, e.cfg.AgyBinaryPath)
+		cancel()
+		if err == nil {
+			agyInfo = fmt.Sprintf("%s (%s)", bin, ver)
+		} else {
+			agyInfo = "不可用: " + err.Error()
+		}
+	}
+
+	managedCount := len(e.store.ListDisabled())
+	e.store.AddEvent(AuditEvent{
+		Time:   now,
+		Level:  "info",
+		Action: "startup_initialized",
+		Message: fmt.Sprintf(
+			"插件初始化完成 v%s：发现 AgyRelay=%d / ECPA ACP=%d / Native=%d，恢复托管禁用=%d，agy=%s，0-Token触发=%v",
+			pluginVersion, relayCount, acpCount, nativeCount, managedCount, agyInfo, e.cfg.TriggerOnZeroTokens,
+		),
+	})
+
+	// Immediately reconcile any managed disables whose reset window elapsed offline.
+	e.ReconcileDueEnabled(e.rootCtx)
+
+	if e.cfg.ProbeOnStartup {
+		_, _ = e.ProbeAllEnabled(e.rootCtx, "startup", 2*time.Second)
+	}
+}
+
+type ProbeAllSummary struct {
+	Probed  int      `json:"probed"`
+	Failed  int      `json:"failed"`
+	Skipped int      `json:"skipped"`
+	Errors  []string `json:"errors,omitempty"`
+}
+
+// ProbeAllEnabled sequentially probes every currently enabled Antigravity account
+// with a stagger delay between accounts to avoid burst traffic.
+func (e *GuardEngine) ProbeAllEnabled(ctx context.Context, trigger string, stagger time.Duration) (ProbeAllSummary, error) {
+	var summary ProbeAllSummary
+	var list cpasdk.HostAuthListResponse
+	if e.call != nil {
+		if err := e.call(cpasdk.MethodHostAuthList, struct{}{}, &list); err != nil {
+			return summary, err
+		}
+	}
+
+	type target struct {
+		source    string
+		stateKey  string
+		authID    string
+		authIndex string
+	}
+	targets := make([]target, 0)
+
+	acpRoot := e.discoverACPRoot(list.Files)
+	if acpRoot != "" {
+		if reg, _, err := readACPRegistry(acpRoot); err == nil {
+			for _, acc := range reg.Accounts {
+				if !acc.isSaved() {
+					continue
+				}
+				if !acc.isEnabled() {
+					summary.Skipped++
+					continue
+				}
+				targets = append(targets, target{
+					source:   sourceECPAACP,
+					stateKey: acpAccountKey(acc.ID),
+					authID:   acc.ID,
+				})
+			}
+		}
+	}
+
+	for _, f := range list.Files {
+		if f.RuntimeOnly {
+			continue
+		}
+		prov := firstNonEmptyStr(f.Provider, f.Type)
+		switch {
+		case isAgyRelayProvider(prov):
+			if f.Disabled {
+				summary.Skipped++
+				continue
+			}
+			targets = append(targets, target{
+				source:    sourceAgyRelay,
+				stateKey:  agyRelayAccountKey(f.ID),
+				authID:    f.ID,
+				authIndex: f.AuthIndex,
+			})
+		case isAntigravityProvider(prov):
+			if f.Disabled {
+				summary.Skipped++
+				continue
+			}
+			targets = append(targets, target{
+				source:    sourceNative,
+				stateKey:  f.ID,
+				authID:    f.ID,
+				authIndex: f.AuthIndex,
+			})
+		}
+	}
+
+	for idx, t := range targets {
+		if ctx.Err() != nil {
+			return summary, ctx.Err()
+		}
+		if idx > 0 && stagger > 0 {
+			timer := time.NewTimer(stagger)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return summary, ctx.Err()
+			case <-timer.C:
+			}
+		}
+		var err error
+		switch t.source {
+		case sourceECPAACP:
+			_, err = e.ProbeACPAccount(ctx, t.authID, trigger)
+		case sourceAgyRelay:
+			_, err = e.ProbeAgyRelayAccount(ctx, t.authID, t.authIndex, trigger)
+		default:
+			_, err = e.ProbeOne(ctx, t.authID, t.authIndex, trigger)
+		}
+		if err != nil {
+			summary.Failed++
+			summary.Errors = append(summary.Errors, fmt.Sprintf("%s: %v", t.stateKey, err))
+		} else {
+			summary.Probed++
+		}
+	}
+	return summary, nil
 }
 
 func (e *GuardEngine) Stop() {
@@ -597,7 +788,11 @@ func (e *GuardEngine) ProbeAgyRelayAccount(ctx context.Context, authID, authInde
 	if err != nil {
 		return nil, err
 	}
-	if entry.Disabled || entry.RuntimeOnly || entry.AuthIndex == "" {
+	if entry.RuntimeOnly || entry.AuthIndex == "" {
+		return nil, nil
+	}
+	// Allow manual inspection of already-disabled accounts, but skip automatic probes.
+	if entry.Disabled && trigger != "manual" {
 		return nil, nil
 	}
 
@@ -627,6 +822,9 @@ func (e *GuardEngine) ProbeAgyRelayAccount(ctx context.Context, authID, authInde
 	}
 
 	e.recordProbeSuccess(stateKey, trigger, snap, now)
+	if entry.Disabled {
+		return &snap, nil
+	}
 	return e.applyHostAuthDecision(entry, sourceAgyRelay, stateKey, snap, trigger, now)
 }
 
@@ -645,7 +843,10 @@ func (e *GuardEngine) ProbeOne(ctx context.Context, authID, authIndex, trigger s
 	if err != nil {
 		return nil, err
 	}
-	if entry.Disabled || entry.RuntimeOnly || entry.AuthIndex == "" {
+	if entry.RuntimeOnly || entry.AuthIndex == "" {
+		return nil, nil
+	}
+	if entry.Disabled && trigger != "manual" {
 		return nil, nil
 	}
 
@@ -675,6 +876,9 @@ func (e *GuardEngine) ProbeOne(ctx context.Context, authID, authIndex, trigger s
 	}
 
 	e.recordProbeSuccess(entry.ID, trigger, snap, now)
+	if entry.Disabled {
+		return &snap, nil
+	}
 	return e.applyHostAuthDecision(entry, sourceNative, entry.ID, snap, trigger, now)
 }
 
@@ -817,6 +1021,8 @@ func (e *GuardEngine) enableCredential(ctx context.Context, entry cpasdk.HostAut
 }
 
 func (e *GuardEngine) ManualEnable(ctx context.Context, stateKey string) error {
+	_, wasManaged := e.store.GetDisabled(stateKey)
+
 	if strings.HasPrefix(stateKey, sourceECPAACP+":") {
 		accID := strings.TrimPrefix(stateKey, sourceECPAACP+":")
 		var authList cpasdk.HostAuthListResponse
@@ -837,12 +1043,17 @@ func (e *GuardEngine) ManualEnable(ctx context.Context, stateKey string) error {
 			return err
 		}
 		_ = e.store.RemoveDisabled(stateKey)
+		e.clearCircuitBreaker(stateKey)
+		msg := "在插件面板手动启用 ECPA ACP 账号（原为手动禁用）"
+		if wasManaged {
+			msg = "手动立即启用 ECPA ACP 账号并移出托管列表"
+		}
 		e.store.AddEvent(AuditEvent{
 			Time:    e.now(),
 			Level:   "info",
-			Action:  "auto_enabled",
+			Action:  "manual_enabled",
 			AuthID:  stateKey,
-			Message: "手动立即启用 ECPA ACP 账号并移出托管列表",
+			Message: msg,
 		})
 		return nil
 	}
@@ -852,14 +1063,30 @@ func (e *GuardEngine) ManualEnable(ctx context.Context, stateKey string) error {
 		if err != nil {
 			return err
 		}
-		return e.enableCredential(ctx, entry, stateKey, "手动立即启用 AgyRelay 账号并移出托管列表")
+		msg := "在插件面板手动启用 AgyRelay 账号（原为手动禁用）"
+		if wasManaged {
+			msg = "手动立即启用 AgyRelay 账号并移出托管列表"
+		}
+		if err := e.enableCredential(ctx, entry, stateKey, msg); err != nil {
+			return err
+		}
+		e.clearCircuitBreaker(stateKey)
+		return nil
 	}
 
 	entry, err := e.findHostAuth(stateKey, stateKey, isAntigravityProvider)
 	if err != nil {
 		return err
 	}
-	return e.enableCredential(ctx, entry, entry.ID, "手动立即启用并移出托管列表")
+	msg := "在插件面板手动启用账号（原为手动禁用）"
+	if wasManaged {
+		msg = "手动立即启用并移出托管列表"
+	}
+	if err := e.enableCredential(ctx, entry, entry.ID, msg); err != nil {
+		return err
+	}
+	e.clearCircuitBreaker(entry.ID)
+	return nil
 }
 
 func (e *GuardEngine) findHostAuth(authID, authIndex string, match func(string) bool) (cpasdk.HostAuthFileEntry, error) {
@@ -880,7 +1107,6 @@ func (e *GuardEngine) findHostAuth(authID, authIndex string, match func(string) 
 
 func (e *GuardEngine) recordProbeSuccess(stateKey, trigger string, snap QuotaSnapshot, now time.Time) {
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	st := e.ensureRuntimeLocked(stateKey)
 	st.LastProbeAt = now
 	st.LastTrigger = trigger
@@ -889,12 +1115,14 @@ func (e *GuardEngine) recordProbeSuccess(stateKey, trigger string, snap QuotaSna
 	st.CircuitReason = ""
 	snapCopy := snap
 	st.Snapshot = &snapCopy
+	persisted := *st
+	e.mu.Unlock()
+	e.store.SetRuntime(stateKey, persisted)
 }
 
 func (e *GuardEngine) recordProbeError(stateKey, trigger string, err error) {
 	now := e.now()
 	e.mu.Lock()
-	defer e.mu.Unlock()
 	st := e.ensureRuntimeLocked(stateKey)
 	st.LastProbeAt = now
 	st.LastTrigger = trigger
@@ -903,6 +1131,24 @@ func (e *GuardEngine) recordProbeError(stateKey, trigger string, err error) {
 		st.CircuitBroken = true
 		st.CircuitReason = ve.Error()
 	}
+	persisted := *st
+	e.mu.Unlock()
+	e.store.SetRuntime(stateKey, persisted)
+}
+
+func (e *GuardEngine) clearCircuitBreaker(stateKey string) {
+	e.mu.Lock()
+	st, ok := e.runtime[stateKey]
+	if !ok {
+		e.mu.Unlock()
+		return
+	}
+	st.CircuitBroken = false
+	st.CircuitReason = ""
+	st.LastError = ""
+	persisted := *st
+	e.mu.Unlock()
+	e.store.SetRuntime(stateKey, persisted)
 }
 
 func (e *GuardEngine) ensureRuntimeLocked(stateKey string) *AccountRuntimeState {

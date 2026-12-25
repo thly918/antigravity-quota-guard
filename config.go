@@ -18,6 +18,7 @@ type Config struct {
 	EnableBufferSeconds       int    `yaml:"enable_buffer_seconds" json:"enable_buffer_seconds"`
 	ProbeCooldownSeconds      int    `yaml:"probe_cooldown_seconds" json:"probe_cooldown_seconds"`
 	TriggerOnZeroTokens       bool   `yaml:"trigger_on_zero_tokens" json:"trigger_on_zero_tokens"`
+	ProbeOnStartup            bool   `yaml:"probe_on_startup" json:"probe_on_startup"`
 	ActiveLazyProbe           bool   `yaml:"active_lazy_probe" json:"active_lazy_probe"`
 	LazyProbeIntervalMinutes  int    `yaml:"lazy_probe_interval_minutes" json:"lazy_probe_interval_minutes"`
 	RequestTimeoutSeconds     int    `yaml:"request_timeout_seconds" json:"request_timeout_seconds"`
@@ -37,6 +38,7 @@ func defaultConfig() Config {
 		EnableBufferSeconds:      20,
 		ProbeCooldownSeconds:     30,
 		TriggerOnZeroTokens:      true,
+		ProbeOnStartup:           false,
 		ActiveLazyProbe:          false,
 		LazyProbeIntervalMinutes: 20,
 		RequestTimeoutSeconds:    15,
@@ -134,6 +136,12 @@ func configFields() []cpasdk.ConfigField {
 			Type:        cpasdk.ConfigFieldTypeBoolean,
 			Default:     true,
 			Description: "当 AgyRelay/反重力 返回 HTTP 200 但 0 Token（如 CLI 将 Individual quota reached 当普通文本返回）时，自动触发单次额度确认并禁用。",
+		},
+		{
+			Name:        "probe_on_startup",
+			Type:        cpasdk.ConfigFieldTypeBoolean,
+			Default:     false,
+			Description: "可选：插件启动初始化时，对已启用的反重力账号错峰执行一次额度检测（账号间隔 2 秒，默认关闭以保持启动零网络请求）。",
 		},
 		{
 			Name:        "active_lazy_probe",
