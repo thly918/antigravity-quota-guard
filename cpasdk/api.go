@@ -89,6 +89,48 @@ type HostRoutingResetCooldownRequest struct {
 	AuthIndex string `json:"auth_index"`
 }
 
+// HostModelExecutionRequest matches sdk/pluginapi.HostModelExecutionRequest (snake_case wire fields).
+type HostModelExecutionRequest struct {
+	EntryProtocol  string      `json:"entry_protocol"`
+	ExitProtocol   string      `json:"exit_protocol"`
+	Model          string      `json:"model"`
+	Stream         bool        `json:"stream"`
+	Body           []byte      `json:"body"`
+	Headers        http.Header `json:"headers"`
+	Query          url.Values  `json:"query"`
+	Alt            string      `json:"alt,omitempty"`
+	ForcedProvider string      `json:"forced_provider,omitempty"`
+	AuthID         string      `json:"auth_id,omitempty"`
+	ProxyURL       string      `json:"proxy_url,omitempty"`
+}
+
+// HostModelExecutionResponse matches sdk/pluginapi.HostModelExecutionResponse (snake_case wire fields).
+type HostModelExecutionResponse struct {
+	StatusCode int         `json:"status_code"`
+	Headers    http.Header `json:"headers"`
+	Body       []byte      `json:"body"`
+}
+
+// HostModelCatalogRequest matches sdk/pluginapi.HostModelCatalogRequest (snake_case wire fields).
+type HostModelCatalogRequest struct {
+	Model    string `json:"model,omitempty"`
+	Provider string `json:"provider,omitempty"`
+}
+
+// HostModelCatalogEntry matches sdk/pluginapi.HostModelCatalogEntry (snake_case wire fields).
+type HostModelCatalogEntry struct {
+	ID          string `json:"id"`
+	OwnedBy     string `json:"owned_by,omitempty"`
+	Type        string `json:"type,omitempty"`
+	DisplayName string `json:"display_name,omitempty"`
+	Name        string `json:"name,omitempty"`
+}
+
+// HostModelCatalogResponse matches sdk/pluginapi.HostModelCatalogResponse (snake_case wire fields).
+type HostModelCatalogResponse struct {
+	Models []HostModelCatalogEntry `json:"models"`
+}
+
 // HTTPResponse matches sdk/pluginapi.HTTPResponse (PascalCase wire fields).
 type HTTPResponse struct {
 	StatusCode int

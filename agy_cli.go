@@ -40,12 +40,43 @@ type agyUsageOutput struct {
 	} `json:"command"`
 }
 
+type agyCachedModels struct {
+	models []string
+	expiry time.Time
+}
+
+type WarmupQuotaExhaustedError struct {
+	Message string
+}
+
+func (e *WarmupQuotaExhaustedError) Error() string {
+	if e.Message != "" {
+		return "quota exhausted during warmup: " + e.Message
+	}
+	return "quota exhausted during warmup"
+}
+
+type agyPrintOutput struct {
+	Status   string `json:"status"`
+	Error    string `json:"error"`
+	Response string `json:"response"`
+	Usage    struct {
+		InputTokens    int64 `json:"input_tokens"`
+		OutputTokens   int64 `json:"output_tokens"`
+		ThinkingTokens int64 `json:"thinking_tokens"`
+		TotalTokens    int64 `json:"total_tokens"`
+	} `json:"usage"`
+}
+
 type agyRunner struct {
 	mu           sync.Mutex
 	cachedBin    string
 	cachedVer    string
 	cachedArgs   []string
 	cachedExpiry time.Time
+
+	modelsMu     sync.Mutex
+	cachedModels map[string]agyCachedModels
 }
 
 type agyExecOptions struct {
@@ -240,6 +271,234 @@ func (r *agyRunner) FetchQuota(ctx context.Context, configuredBin string, opts a
 	}
 
 	return parseAgyUsageSnapshot(stdout.Bytes(), now)
+}
+
+func (r *agyRunner) DiscoverModels(ctx context.Context, configuredBin string, opts agyExecOptions) ([]string, error) {
+	binPath, _, _, err := r.inspect(ctx, configuredBin)
+	if err != nil {
+		return nil, err
+	}
+	cacheKey := binPath + "\x00" + opts.ProfileDir
+	r.modelsMu.Lock()
+	if entry, ok := r.cachedModels[cacheKey]; ok && time.Now().Before(entry.expiry) && len(entry.models) > 0 {
+		out := append([]string(nil), entry.models...)
+		r.modelsMu.Unlock()
+		return out, nil
+	}
+	r.modelsMu.Unlock()
+
+	mCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(mCtx, binPath, "models")
+	cmd.Env = buildAgyEnv(os.Environ(), opts)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		errMsg := strings.TrimSpace(stderr.String())
+		if errMsg == "" {
+			errMsg = strings.TrimSpace(stdout.String())
+		}
+		if len(errMsg) > 240 {
+			errMsg = errMsg[:240]
+		}
+		if errMsg != "" {
+			return nil, fmt.Errorf("agy models failed: %w (%s)", err, errMsg)
+		}
+		return nil, fmt.Errorf("agy models failed: %w", err)
+	}
+	models := parseAgyModelSlugs(stdout.String())
+	if len(models) > 0 {
+		r.modelsMu.Lock()
+		if r.cachedModels == nil {
+			r.cachedModels = make(map[string]agyCachedModels)
+		}
+		r.cachedModels[cacheKey] = agyCachedModels{
+			models: append([]string(nil), models...),
+			expiry: time.Now().Add(30 * time.Minute),
+		}
+		r.modelsMu.Unlock()
+	}
+	return models, nil
+}
+
+func parseAgyModelSlugs(raw string) []string {
+	seen := make(map[string]bool)
+	out := make([]string, 0)
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "*•-"))
+		if line == "" {
+			continue
+		}
+		var slug string
+		if parts := strings.SplitN(line, "\t", 2); len(parts) == 2 {
+			slug = strings.TrimSpace(parts[0])
+		} else if fields := strings.Fields(line); len(fields) > 0 {
+			slug = strings.TrimSpace(fields[0])
+		}
+		if !looksLikeAgyModelSlug(slug) {
+			continue
+		}
+		if !seen[slug] {
+			seen[slug] = true
+			out = append(out, slug)
+		}
+	}
+	return out
+}
+
+func looksLikeAgyModelSlug(s string) bool {
+	if s == "" || len(s) > 120 || strings.ContainsAny(s, "()[]{} \t") {
+		return false
+	}
+	if !strings.Contains(s, "-") {
+		return false
+	}
+	lower := strings.ToLower(s)
+	if strings.HasSuffix(lower, ":") {
+		return false
+	}
+	for _, r := range lower {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r == '-' || r == '.' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func (r *agyRunner) RunWarmup(ctx context.Context, configuredBin string, opts agyExecOptions, modelOverride, watchGroups, prompt string) (string, int64, error) {
+	binPath, _, _, err := r.inspect(ctx, configuredBin)
+	if err != nil {
+		return "", 0, err
+	}
+
+	targetSlug := stripModelPrefix(modelOverride)
+	if strings.EqualFold(targetSlug, "default") {
+		targetSlug = ""
+	}
+	if targetSlug == "" && strings.TrimSpace(modelOverride) == "" {
+		if discovered, errDisc := r.DiscoverModels(ctx, configuredBin, opts); errDisc == nil {
+			targetSlug = pickBestWarmupModel(discovered, watchGroups)
+		}
+	}
+
+	tmpDir, err := os.MkdirTemp("", "ag-warmup-*")
+	if err != nil {
+		return "", 0, fmt.Errorf("create warmup temp dir: %w", err)
+	}
+	defer os.RemoveAll(tmpDir)
+
+	args := []string{"-p", prompt, "--output-format", "json", "--disable-slash-commands"}
+	if targetSlug != "" {
+		args = append(args, "--model", targetSlug)
+	}
+
+	cmd := exec.CommandContext(ctx, binPath, args...)
+	cmd.Dir = tmpDir
+	cmd.Env = buildAgyEnv(os.Environ(), opts)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	runErr := cmd.Run()
+	if ctx.Err() != nil {
+		return targetSlug, 0, ctx.Err()
+	}
+
+	stdoutStr := strings.TrimSpace(stdout.String())
+	stderrStr := strings.TrimSpace(stderr.String())
+	combined := strings.TrimSpace(stdoutStr + "\n" + stderrStr)
+	upperCombined := strings.ToUpper(combined)
+	if strings.Contains(upperCombined, "VALIDATION_REQUIRED") {
+		return targetSlug, 0, &ValidationRequiredError{Reason: "VALIDATION_REQUIRED", Message: truncateText(combined, 240)}
+	}
+	if strings.Contains(upperCombined, "TOS_VIOLATION") {
+		return targetSlug, 0, &ValidationRequiredError{Reason: "TOS_VIOLATION", Message: truncateText(combined, 240)}
+	}
+
+	usedModel := firstNonEmptyStr(targetSlug, "agy-default")
+	var parsed agyPrintOutput
+	hasJSON := decodeLastJSONObject([]byte(stdoutStr), &parsed)
+	if hasJSON {
+		if strings.Contains(strings.ToUpper(parsed.Error), "VALIDATION_REQUIRED") {
+			return usedModel, 0, &ValidationRequiredError{Reason: "VALIDATION_REQUIRED", Message: truncateText(parsed.Error, 240)}
+		}
+		if strings.Contains(strings.ToUpper(parsed.Error), "TOS_VIOLATION") {
+			return usedModel, 0, &ValidationRequiredError{Reason: "TOS_VIOLATION", Message: truncateText(parsed.Error, 240)}
+		}
+		if looksLikeQuotaError(parsed.Response) {
+			return usedModel, 0, &WarmupQuotaExhaustedError{Message: truncateText(parsed.Response, 200)}
+		}
+		if looksLikeQuotaError(parsed.Error) {
+			return usedModel, 0, &WarmupQuotaExhaustedError{Message: truncateText(parsed.Error, 200)}
+		}
+	}
+
+	if runErr != nil {
+		if looksLikeQuotaError(combined) {
+			return usedModel, 0, &WarmupQuotaExhaustedError{Message: truncateText(combined, 200)}
+		}
+		if combined != "" {
+			return usedModel, 0, fmt.Errorf("agy warmup failed: %w (%s)", runErr, truncateText(combined, 240))
+		}
+		return usedModel, 0, fmt.Errorf("agy warmup failed: %w", runErr)
+	}
+
+	if !hasJSON {
+		if looksLikeQuotaError(stdoutStr) {
+			return usedModel, 0, &WarmupQuotaExhaustedError{Message: truncateText(stdoutStr, 200)}
+		}
+		return usedModel, 0, fmt.Errorf("agy warmup returned non-JSON output: %s", truncateText(stdoutStr, 200))
+	}
+
+	if parsed.Status != "" && !strings.EqualFold(parsed.Status, "SUCCESS") && !strings.EqualFold(parsed.Status, "ok") {
+		if looksLikeQuotaError(parsed.Error) || looksLikeQuotaError(parsed.Response) {
+			return usedModel, 0, &WarmupQuotaExhaustedError{Message: truncateText(firstNonEmptyStr(parsed.Error, parsed.Response), 200)}
+		}
+		return usedModel, 0, fmt.Errorf("agy warmup returned status %q: %s", parsed.Status, truncateText(parsed.Error, 200))
+	}
+
+	total := parsed.Usage.TotalTokens
+	if total == 0 {
+		total = parsed.Usage.InputTokens + parsed.Usage.OutputTokens + parsed.Usage.ThinkingTokens
+	}
+	if total == 0 && strings.TrimSpace(parsed.Response) == "" {
+		return usedModel, 0, errors.New("agy warmup returned empty response with 0 tokens")
+	}
+	return usedModel, total, nil
+}
+
+func decodeLastJSONObject(raw []byte, dst any) bool {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return false
+	}
+	if json.Unmarshal(trimmed, dst) == nil {
+		return true
+	}
+	lines := bytes.Split(trimmed, []byte("\n"))
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := bytes.TrimSpace(lines[i])
+		if len(line) == 0 || line[0] != '{' {
+			continue
+		}
+		if json.Unmarshal(line, dst) == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func truncateText(s string, max int) string {
+	s = strings.TrimSpace(s)
+	if max <= 0 || len(s) <= max {
+		return s
+	}
+	return s[:max]
 }
 
 func buildAgyEnv(base []string, opts agyExecOptions) []string {

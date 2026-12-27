@@ -390,7 +390,7 @@ func TestWireDispatchContracts(t *testing.T) {
 	rawMgmt, _ := json.Marshal(mgmt)
 	var mgmtDecoded map[string]any
 	_ = json.Unmarshal(rawMgmt, &mgmtDecoded)
-	if len(mgmtDecoded["routes"].([]any)) != 4 || len(mgmtDecoded["resources"].([]any)) != 1 {
+	if len(mgmtDecoded["routes"].([]any)) != 7 || len(mgmtDecoded["resources"].([]any)) != 1 {
 		t.Fatalf("unexpected management registration: %s", string(rawMgmt))
 	}
 }

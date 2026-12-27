@@ -42,13 +42,22 @@ type GuardEngine struct {
 	rootCancel context.CancelFunc
 	wg         sync.WaitGroup
 
-	probeCh chan probeTask
+	probeCh      chan probeTask
+	warmupWakeCh chan struct{}
+	warmupExecMu sync.Mutex
 
-	mu            sync.Mutex
-	runtime       map[string]*AccountRuntimeState // keyed by canonical stateKey
-	lastTriggerAt map[string]time.Time            // keyed by debounce key
-	inFlight      map[string]bool
-	enqueued      map[string]bool
+	postWarmupDelay    time.Duration
+	weeklyBaseGraceDur time.Duration
+	maxJitterDur       time.Duration
+	retryStepDur       time.Duration
+
+	mu                sync.Mutex
+	runtime           map[string]*AccountRuntimeState // keyed by canonical stateKey
+	lastTriggerAt     map[string]time.Time            // keyed by debounce key
+	observedModels    map[string]string               // keyed by lowercase provider
+	inFlight          map[string]bool
+	enqueued          map[string]bool
+	weeklyInitPending bool
 }
 
 func NewGuardEngine(cfg Config, call hostCaller, nowFn func() time.Time) *GuardEngine {
@@ -63,18 +72,24 @@ func NewGuardEngine(cfg Config, call hostCaller, nowFn func() time.Time) *GuardE
 		hydrated[k] = &vCopy
 	}
 	return &GuardEngine{
-		cfg:           cfg,
-		call:          call,
-		nowFn:         nowFn,
-		store:         store,
-		agy:           &agyRunner{},
-		rootCtx:       ctx,
-		rootCancel:    cancel,
-		probeCh:       make(chan probeTask, 64),
-		runtime:       hydrated,
-		lastTriggerAt: make(map[string]time.Time),
-		inFlight:      make(map[string]bool),
-		enqueued:      make(map[string]bool),
+		cfg:                cfg,
+		call:               call,
+		nowFn:              nowFn,
+		store:              store,
+		agy:                &agyRunner{},
+		rootCtx:            ctx,
+		rootCancel:         cancel,
+		probeCh:            make(chan probeTask, 64),
+		warmupWakeCh:       make(chan struct{}, 1),
+		postWarmupDelay:    4 * time.Second,
+		weeklyBaseGraceDur: 60 * time.Second,
+		maxJitterDur:       90 * time.Second,
+		retryStepDur:       3 * time.Minute,
+		runtime:            hydrated,
+		lastTriggerAt:      make(map[string]time.Time),
+		observedModels:     make(map[string]string),
+		inFlight:           make(map[string]bool),
+		enqueued:           make(map[string]bool),
 	}
 }
 
@@ -82,6 +97,7 @@ func (e *GuardEngine) Start() {
 	if !e.cfg.Enabled {
 		return
 	}
+	ws := e.EffectiveWarmupSettings()
 	e.logHost("info", "antigravity-quota-guard started", map[string]any{
 		"version":                    pluginVersion,
 		"watch_groups":               e.cfg.WatchGroups,
@@ -89,14 +105,19 @@ func (e *GuardEngine) Start() {
 		"trigger_on_zero_tokens":     e.cfg.TriggerOnZeroTokens,
 		"probe_on_startup":           e.cfg.ProbeOnStartup,
 		"active_lazy_probe":          e.cfg.ActiveLazyProbe,
+		"warmup_prework_enabled":     ws.PreworkEnabled,
+		"warmup_prework_time":        ws.PreworkTime,
+		"warmup_prework_mode":        ws.PreworkMode,
+		"warmup_weekly_reset":        ws.WeeklyResetEnabled,
 		"dry_run":                    e.cfg.DryRun,
 		"managed_disabled_on_launch": len(e.store.ListDisabled()),
 	})
 
-	e.wg.Add(3)
+	e.wg.Add(4)
 	go e.initializeOnStart()
 	go e.probeWorker()
 	go e.resetTimerLoop()
+	go e.warmupWorker()
 }
 
 func (e *GuardEngine) initializeOnStart() {
@@ -165,10 +186,13 @@ func (e *GuardEngine) initializeOnStart() {
 	})
 
 	// Immediately reconcile any managed disables whose reset window elapsed offline.
-	e.ReconcileDueEnabled(e.rootCtx)
+	newlyEnabled := e.ReconcileDueEnabled(e.rootCtx)
+	e.evaluateWarmupSchedules(newlyEnabled)
 
 	if e.cfg.ProbeOnStartup {
 		_, _ = e.ProbeAllEnabled(e.rootCtx, "startup", 2*time.Second)
+	} else if e.EffectiveWarmupSettings().WeeklyResetEnabled {
+		e.probeMissingSnapshots(e.rootCtx, "weekly_init", 2*time.Second)
 	}
 }
 
@@ -316,6 +340,15 @@ func (e *GuardEngine) HandleUsage(rec cpasdk.UsageRecord) {
 	if !e.modelMatchesWatchGroups(bareModel) {
 		return
 	}
+	if !rec.Failed && !isZeroTokenRecord(rec) && strings.TrimSpace(rec.Model) != "" {
+		provKey := strings.ToLower(strings.TrimSpace(rec.Provider))
+		e.mu.Lock()
+		if e.observedModels == nil {
+			e.observedModels = make(map[string]string)
+		}
+		e.observedModels[provKey] = strings.TrimSpace(rec.Model)
+		e.mu.Unlock()
+	}
 
 	trigger := ""
 	minInterval := cooldown
@@ -441,7 +474,8 @@ func (e *GuardEngine) probeWorker() {
 
 func (e *GuardEngine) resetTimerLoop() {
 	defer e.wg.Done()
-	e.ReconcileDueEnabled(e.rootCtx)
+	newlyEnabled := e.ReconcileDueEnabled(e.rootCtx)
+	e.evaluateWarmupSchedules(newlyEnabled)
 
 	ticker := time.NewTicker(15 * time.Second)
 	defer ticker.Stop()
@@ -450,7 +484,8 @@ func (e *GuardEngine) resetTimerLoop() {
 		case <-e.rootCtx.Done():
 			return
 		case <-ticker.C:
-			e.ReconcileDueEnabled(e.rootCtx)
+			newlyEnabled := e.ReconcileDueEnabled(e.rootCtx)
+			e.evaluateWarmupSchedules(newlyEnabled)
 		}
 	}
 }
@@ -467,12 +502,14 @@ func (e *GuardEngine) discoverACPRoot(authFiles []cpasdk.HostAuthFileEntry) stri
 
 // ReconcileDueEnabled performs zero-network local checks and re-enables accounts
 // whose managed reset window has passed (both CPA auth files and ECPA ACP accounts).
-func (e *GuardEngine) ReconcileDueEnabled(ctx context.Context) {
+// It returns records that were auto-enabled during this pass.
+func (e *GuardEngine) ReconcileDueEnabled(ctx context.Context) []ManagedDisabledRecord {
 	records := e.store.ListDisabled()
 	if len(records) == 0 {
-		return
+		return nil
 	}
 	now := e.now()
+	var newlyEnabled []ManagedDisabledRecord
 
 	var authList cpasdk.HostAuthListResponse
 	authListed := false
@@ -500,7 +537,7 @@ func (e *GuardEngine) ReconcileDueEnabled(ctx context.Context) {
 
 	for _, rec := range records {
 		if ctx.Err() != nil {
-			return
+			return newlyEnabled
 		}
 		src := rec.Source
 		if src == "" {
@@ -514,7 +551,9 @@ func (e *GuardEngine) ReconcileDueEnabled(ctx context.Context) {
 		}
 
 		if src == sourceECPAACP {
-			e.reconcileDueACP(rec, now)
+			if e.reconcileDueACP(rec, now) {
+				newlyEnabled = append(newlyEnabled, rec)
+			}
 			continue
 		}
 
@@ -554,18 +593,21 @@ func (e *GuardEngine) ReconcileDueEnabled(ctx context.Context) {
 				Email:   entry.Email,
 				Message: fmt.Sprintf("自动启用失败: %v", err),
 			})
+			continue
 		}
+		newlyEnabled = append(newlyEnabled, rec)
 	}
+	return newlyEnabled
 }
 
-func (e *GuardEngine) reconcileDueACP(rec ManagedDisabledRecord, now time.Time) {
+func (e *GuardEngine) reconcileDueACP(rec ManagedDisabledRecord, now time.Time) bool {
 	root := firstNonEmptyStr(rec.ACPRoot, e.discoverACPRoot(nil))
 	if root == "" {
-		return
+		return false
 	}
 	reg, _, err := readACPRegistry(root)
 	if err != nil {
-		return
+		return false
 	}
 	accID := firstNonEmptyStr(rec.AccountID, strings.TrimPrefix(rec.AuthID, sourceECPAACP+":"))
 	var target *ACPAccount
@@ -577,7 +619,7 @@ func (e *GuardEngine) reconcileDueACP(rec ManagedDisabledRecord, now time.Time) 
 	}
 	if target == nil {
 		_ = e.store.RemoveDisabled(rec.AuthID)
-		return
+		return false
 	}
 	if target.isEnabled() {
 		_ = e.store.RemoveDisabled(rec.AuthID)
@@ -589,10 +631,10 @@ func (e *GuardEngine) reconcileDueACP(rec ManagedDisabledRecord, now time.Time) 
 			Email:   firstNonEmptyStr(target.Email, target.Label),
 			Message: "检测到 ECPA ACP 账号已被手动启用，已移出插件托管禁用列表",
 		})
-		return
+		return false
 	}
 	if now.Before(rec.EnableAt) {
-		return
+		return false
 	}
 	if err := setACPAccountEnabled(root, accID, true); err != nil {
 		e.store.AddEvent(AuditEvent{
@@ -603,7 +645,7 @@ func (e *GuardEngine) reconcileDueACP(rec ManagedDisabledRecord, now time.Time) 
 			Email:   firstNonEmptyStr(target.Email, target.Label),
 			Message: fmt.Sprintf("ECPA ACP 自动启用失败: %v", err),
 		})
-		return
+		return false
 	}
 	_ = e.store.RemoveDisabled(rec.AuthID)
 	e.store.AddEvent(AuditEvent{
@@ -618,6 +660,7 @@ func (e *GuardEngine) reconcileDueACP(rec ManagedDisabledRecord, now time.Time) 
 		"account_id": accID,
 		"email":      target.Email,
 	})
+	return true
 }
 
 func (e *GuardEngine) probeACPPool(ctx context.Context, trigger string) {

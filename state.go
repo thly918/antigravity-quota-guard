@@ -40,27 +40,79 @@ type AuditEvent struct {
 	Message string    `json:"message"`
 }
 
+type WarmupSettings struct {
+	PreworkEnabled     bool      `json:"prework_enabled"`
+	WeeklyResetEnabled bool      `json:"weekly_reset_enabled"`
+	Timezone           string    `json:"timezone"`
+	PreworkTime        string    `json:"prework_time"`
+	PreworkDays        string    `json:"prework_days"`
+	PreworkMode        string    `json:"prework_mode"` // "single", "all", "count"
+	PreworkCount       int       `json:"prework_count"`
+	StaggerMinutes     int       `json:"stagger_minutes"`
+	Model              string    `json:"model,omitempty"`
+	UpdatedAt          time.Time `json:"updated_at,omitempty"`
+}
+
+type AccountWarmupState struct {
+	Paused              bool      `json:"paused,omitempty"`
+	LastWarmupAt        time.Time `json:"last_warmup_at,omitempty"`
+	LastWarmupReason    string    `json:"last_warmup_reason,omitempty"` // "prework", "weekly_reset", "manual"
+	LastWarmupStatus    string    `json:"last_warmup_status,omitempty"` // "succeeded", "skipped_active", "failed", "dry_run", "quota_exhausted"
+	LastWarmupModel     string    `json:"last_warmup_model,omitempty"`
+	LastWarmupMessage   string    `json:"last_warmup_message,omitempty"`
+	LastPreworkDate     string    `json:"last_prework_date,omitempty"`
+	LastWeeklyResetAt   time.Time `json:"last_weekly_reset_at,omitempty"`
+	LastWeeklyAttemptAt time.Time `json:"last_weekly_attempt_at,omitempty"`
+	WeeklyRetryCount    int       `json:"weekly_retry_count,omitempty"`
+}
+
+type PreworkBatchState struct {
+	RunKey      string    `json:"run_key"`
+	Date        string    `json:"date"`
+	TargetCount int       `json:"target_count"`
+	Satisfied   int       `json:"satisfied"`
+	TriedKeys   []string  `json:"tried_keys,omitempty"`
+	NextSlotAt  time.Time `json:"next_slot_at"`
+	Completed   bool      `json:"completed"`
+}
+
+type PendingWarmupTask struct {
+	StateKey  string    `json:"state_key"`
+	Reason    string    `json:"reason"` // "weekly_reset"
+	NotBefore time.Time `json:"not_before"`
+	ResetRef  time.Time `json:"reset_ref,omitempty"`
+}
+
 type persistedState struct {
 	Version         int                              `json:"version"`
 	ManagedDisabled map[string]ManagedDisabledRecord `json:"managed_disabled"`
 	Runtime         map[string]AccountRuntimeState   `json:"runtime,omitempty"`
 	Events          []AuditEvent                     `json:"events,omitempty"`
+	WarmupSettings  *WarmupSettings                  `json:"warmup_settings,omitempty"`
+	WarmupAccounts  map[string]AccountWarmupState    `json:"warmup_accounts,omitempty"`
+	PreworkBatch    *PreworkBatchState               `json:"prework_batch,omitempty"`
+	PendingWarmups  []PendingWarmupTask              `json:"pending_warmups,omitempty"`
 }
 
 type StateStore struct {
-	mu       sync.RWMutex
-	filePath string
-	disabled map[string]ManagedDisabledRecord
-	runtime  map[string]AccountRuntimeState
-	events   []AuditEvent
+	mu             sync.RWMutex
+	filePath       string
+	disabled       map[string]ManagedDisabledRecord
+	runtime        map[string]AccountRuntimeState
+	events         []AuditEvent
+	warmupSettings *WarmupSettings
+	warmupAccounts map[string]AccountWarmupState
+	preworkBatch   *PreworkBatchState
+	pendingWarmups []PendingWarmupTask
 }
 
 func NewStateStore(filePath string) *StateStore {
 	s := &StateStore{
-		filePath: filePath,
-		disabled: make(map[string]ManagedDisabledRecord),
-		runtime:  make(map[string]AccountRuntimeState),
-		events:   make([]AuditEvent, 0, 32),
+		filePath:       filePath,
+		disabled:       make(map[string]ManagedDisabledRecord),
+		runtime:        make(map[string]AccountRuntimeState),
+		events:         make([]AuditEvent, 0, 32),
+		warmupAccounts: make(map[string]AccountWarmupState),
 	}
 	s.load()
 	return s
@@ -90,6 +142,30 @@ func (s *StateStore) load() {
 		}
 		s.events = append([]AuditEvent(nil), ps.Events...)
 	}
+	if ps.WarmupSettings != nil {
+		ws := *ps.WarmupSettings
+		s.warmupSettings = &ws
+	}
+	if ps.WarmupAccounts != nil {
+		s.warmupAccounts = ps.WarmupAccounts
+	}
+	if ps.PreworkBatch != nil {
+		s.preworkBatch = clonePreworkBatch(ps.PreworkBatch)
+	}
+	if len(ps.PendingWarmups) > 0 {
+		s.pendingWarmups = append([]PendingWarmupTask(nil), ps.PendingWarmups...)
+	}
+}
+
+func clonePreworkBatch(b *PreworkBatchState) *PreworkBatchState {
+	if b == nil {
+		return nil
+	}
+	cp := *b
+	if len(b.TriedKeys) > 0 {
+		cp.TriedKeys = append([]string(nil), b.TriedKeys...)
+	}
+	return &cp
 }
 
 // EnsureInitialized creates parent directories and writes an initial state file
@@ -128,6 +204,10 @@ func (s *StateStore) saveLocked() error {
 		ManagedDisabled: s.disabled,
 		Runtime:         s.runtime,
 		Events:          persistedEvents,
+		WarmupSettings:  s.warmupSettings,
+		WarmupAccounts:  s.warmupAccounts,
+		PreworkBatch:    s.preworkBatch,
+		PendingWarmups:  s.pendingWarmups,
 	}, "", "  ")
 	if err != nil {
 		return err
@@ -215,4 +295,107 @@ func (s *StateStore) Events() []AuditEvent {
 		out[i] = s.events[len(s.events)-1-i]
 	}
 	return out
+}
+
+func (s *StateStore) GetWarmupSettings() (WarmupSettings, bool) {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if s.warmupSettings == nil {
+		return WarmupSettings{}, false
+	}
+	return *s.warmupSettings, true
+}
+
+func (s *StateStore) SetWarmupSettings(ws WarmupSettings) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	cp := ws
+	s.warmupSettings = &cp
+	return s.saveLocked()
+}
+
+func (s *StateStore) GetAccountWarmup(key string) AccountWarmupState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.warmupAccounts[key]
+}
+
+func (s *StateStore) SetAccountWarmup(key string, st AccountWarmupState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.warmupAccounts == nil {
+		s.warmupAccounts = make(map[string]AccountWarmupState)
+	}
+	s.warmupAccounts[key] = st
+	_ = s.saveLocked()
+}
+
+func (s *StateStore) WarmupAccountsSnapshot() map[string]AccountWarmupState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	out := make(map[string]AccountWarmupState, len(s.warmupAccounts))
+	for k, v := range s.warmupAccounts {
+		out[k] = v
+	}
+	return out
+}
+
+func (s *StateStore) GetPreworkBatch() *PreworkBatchState {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return clonePreworkBatch(s.preworkBatch)
+}
+
+func (s *StateStore) SetPreworkBatch(b *PreworkBatchState) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.preworkBatch = clonePreworkBatch(b)
+	_ = s.saveLocked()
+}
+
+func (s *StateStore) ListPendingWarmups() []PendingWarmupTask {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	if len(s.pendingWarmups) == 0 {
+		return nil
+	}
+	out := make([]PendingWarmupTask, len(s.pendingWarmups))
+	copy(out, s.pendingWarmups)
+	return out
+}
+
+func (s *StateStore) UpsertPendingWarmup(task PendingWarmupTask) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for i := range s.pendingWarmups {
+		if s.pendingWarmups[i].StateKey == task.StateKey && s.pendingWarmups[i].Reason == task.Reason {
+			s.pendingWarmups[i] = task
+			_ = s.saveLocked()
+			return
+		}
+	}
+	s.pendingWarmups = append(s.pendingWarmups, task)
+	_ = s.saveLocked()
+}
+
+func (s *StateStore) RemovePendingWarmup(stateKey, reason string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.pendingWarmups) == 0 {
+		return
+	}
+	kept := s.pendingWarmups[:0]
+	changed := false
+	for _, t := range s.pendingWarmups {
+		if t.StateKey == stateKey && t.Reason == reason {
+			changed = true
+			continue
+		}
+		kept = append(kept, t)
+	}
+	if !changed {
+		return
+	}
+	s.pendingWarmups = append([]PendingWarmupTask(nil), kept...)
+	_ = s.saveLocked()
 }

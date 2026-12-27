@@ -3,7 +3,10 @@ package main
 import (
 	"bytes"
 	"fmt"
+	"strconv"
 	"strings"
+	"time"
+	_ "time/tzdata"
 
 	"antigravity-quota-guard/cpasdk"
 	"gopkg.in/yaml.v3"
@@ -26,6 +29,15 @@ type Config struct {
 	StateFile                 string `yaml:"state_file" json:"state_file"`
 	ACPRootDir                string `yaml:"acp_root_dir" json:"acp_root_dir"`
 	AgyBinaryPath             string `yaml:"agy_binary_path" json:"agy_binary_path"`
+	WarmupPreworkEnabled      bool   `yaml:"warmup_prework_enabled" json:"warmup_prework_enabled"`
+	WarmupWeeklyResetEnabled  bool   `yaml:"warmup_weekly_reset_enabled" json:"warmup_weekly_reset_enabled"`
+	WarmupTimezone            string `yaml:"warmup_timezone" json:"warmup_timezone"`
+	WarmupPreworkTime         string `yaml:"warmup_prework_time" json:"warmup_prework_time"`
+	WarmupPreworkDays         string `yaml:"warmup_prework_days" json:"warmup_prework_days"`
+	WarmupPreworkMode         string `yaml:"warmup_prework_mode" json:"warmup_prework_mode"`
+	WarmupPreworkCount        int    `yaml:"warmup_prework_count" json:"warmup_prework_count"`
+	WarmupStaggerMinutes      int    `yaml:"warmup_stagger_minutes" json:"warmup_stagger_minutes"`
+	WarmupModel               string `yaml:"warmup_model" json:"warmup_model"`
 }
 
 func defaultConfig() Config {
@@ -44,6 +56,15 @@ func defaultConfig() Config {
 		RequestTimeoutSeconds:    15,
 		DryRun:                   false,
 		StateFile:                "plugins/antigravity-quota-guard-state.json",
+		WarmupPreworkEnabled:     false,
+		WarmupWeeklyResetEnabled: false,
+		WarmupTimezone:           "Asia/Shanghai",
+		WarmupPreworkTime:        "05:00",
+		WarmupPreworkDays:        "mon-fri",
+		WarmupPreworkMode:        "single",
+		WarmupPreworkCount:       2,
+		WarmupStaggerMinutes:     15,
+		WarmupModel:              "",
 	}
 }
 
@@ -89,7 +110,128 @@ func parseConfig(raw []byte) (Config, error) {
 	}
 	cfg.ACPRootDir = strings.TrimSpace(cfg.ACPRootDir)
 	cfg.AgyBinaryPath = strings.TrimSpace(cfg.AgyBinaryPath)
+	cfg.WarmupTimezone = strings.TrimSpace(cfg.WarmupTimezone)
+	if cfg.WarmupTimezone == "" {
+		cfg.WarmupTimezone = "Asia/Shanghai"
+	}
+	if _, err := time.LoadLocation(cfg.WarmupTimezone); err != nil {
+		return Config{}, fmt.Errorf("invalid warmup_timezone %q: %w", cfg.WarmupTimezone, err)
+	}
+	_, _, normTime, err := normalizePreworkTime(cfg.WarmupPreworkTime)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid warmup_prework_time: %w", err)
+	}
+	cfg.WarmupPreworkTime = normTime
+	_, normDays, err := parseWarmupWeekdays(cfg.WarmupPreworkDays)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid warmup_prework_days: %w", err)
+	}
+	cfg.WarmupPreworkDays = normDays
+	normMode, err := normalizeWarmupMode(cfg.WarmupPreworkMode)
+	if err != nil {
+		return Config{}, fmt.Errorf("invalid warmup_prework_mode: %w", err)
+	}
+	cfg.WarmupPreworkMode = normMode
+	if cfg.WarmupPreworkCount < 1 || cfg.WarmupPreworkCount > 50 {
+		return Config{}, fmt.Errorf("warmup_prework_count must be between 1 and 50")
+	}
+	if cfg.WarmupStaggerMinutes < 1 || cfg.WarmupStaggerMinutes > 180 {
+		return Config{}, fmt.Errorf("warmup_stagger_minutes must be between 1 and 180")
+	}
+	cfg.WarmupModel = strings.TrimSpace(cfg.WarmupModel)
 	return cfg, nil
+}
+
+func normalizePreworkTime(raw string) (hour, min int, formatted string, err error) {
+	s := strings.TrimSpace(raw)
+	if s == "" {
+		s = "05:00"
+	}
+	parts := strings.Split(s, ":")
+	if len(parts) != 2 {
+		return 0, 0, "", fmt.Errorf("expected HH:MM (got %q)", raw)
+	}
+	h, errH := strconv.Atoi(strings.TrimSpace(parts[0]))
+	m, errM := strconv.Atoi(strings.TrimSpace(parts[1]))
+	if errH != nil || errM != nil || h < 0 || h > 23 || m < 0 || m > 59 {
+		return 0, 0, "", fmt.Errorf("time must be 00:00 to 23:59 (got %q)", raw)
+	}
+	return h, m, fmt.Sprintf("%02d:%02d", h, m), nil
+}
+
+func parseWarmupWeekdays(raw string) (map[time.Weekday]bool, string, error) {
+	s := strings.ToLower(strings.TrimSpace(raw))
+	if s == "" {
+		s = "mon-fri"
+	}
+	days := make(map[time.Weekday]bool)
+	switch s {
+	case "mon-fri", "weekdays":
+		for d := time.Monday; d <= time.Friday; d++ {
+			days[d] = true
+		}
+		return days, "mon-fri", nil
+	case "daily", "all", "everyday":
+		for d := time.Sunday; d <= time.Saturday; d++ {
+			days[d] = true
+		}
+		return days, "daily", nil
+	case "weekends", "sat-sun":
+		days[time.Saturday] = true
+		days[time.Sunday] = true
+		return days, "weekends", nil
+	}
+	tokens := strings.Split(s, ",")
+	canonical := make([]string, 0, len(tokens))
+	seen := make(map[time.Weekday]bool)
+	for _, tok := range tokens {
+		t := strings.TrimSpace(tok)
+		if t == "" {
+			continue
+		}
+		var wd time.Weekday
+		var name string
+		switch t {
+		case "mon", "monday", "1":
+			wd, name = time.Monday, "mon"
+		case "tue", "tues", "tuesday", "2":
+			wd, name = time.Tuesday, "tue"
+		case "wed", "wednesday", "3":
+			wd, name = time.Wednesday, "wed"
+		case "thu", "thur", "thurs", "thursday", "4":
+			wd, name = time.Thursday, "thu"
+		case "fri", "friday", "5":
+			wd, name = time.Friday, "fri"
+		case "sat", "saturday", "6":
+			wd, name = time.Saturday, "sat"
+		case "sun", "sunday", "0", "7":
+			wd, name = time.Sunday, "sun"
+		default:
+			return nil, "", fmt.Errorf("unknown weekday token %q", t)
+		}
+		days[wd] = true
+		if !seen[wd] {
+			seen[wd] = true
+			canonical = append(canonical, name)
+		}
+	}
+	if len(days) == 0 {
+		return nil, "", fmt.Errorf("no valid weekdays in %q", raw)
+	}
+	return days, strings.Join(canonical, ","), nil
+}
+
+func normalizeWarmupMode(raw string) (string, error) {
+	m := strings.ToLower(strings.TrimSpace(raw))
+	if m == "" {
+		return "single", nil
+	}
+	switch m {
+	case "single", "all", "count":
+		return m, nil
+	default:
+		return "", fmt.Errorf("must be one of single, all, count (got %q)", raw)
+	}
 }
 
 func configFields() []cpasdk.ConfigField {
@@ -184,6 +326,61 @@ func configFields() []cpasdk.ConfigField {
 			Type:        cpasdk.ConfigFieldTypeString,
 			Default:     "",
 			Description: "可选：官方 agy CLI 可执行文件路径（如 /opt/ecpa/agy）；留空自动探测。",
+		},
+		{
+			Name:        "warmup_prework_enabled",
+			Type:        cpasdk.ConfigFieldTypeBoolean,
+			Default:     false,
+			Description: "开启上班前 5 小时自动预热（也可在插件看板页面实时切换并持久化）。",
+		},
+		{
+			Name:        "warmup_weekly_reset_enabled",
+			Type:        cpasdk.ConfigFieldTypeBoolean,
+			Default:     false,
+			Description: "开启周限额刷新自动预热（周限到期恢复或自然重置后自动启动新周期，零空转）。",
+		},
+		{
+			Name:        "warmup_timezone",
+			Type:        cpasdk.ConfigFieldTypeString,
+			Default:     "Asia/Shanghai",
+			Description: "上班前自动预热使用的 IANA 时区（默认 Asia/Shanghai）。",
+		},
+		{
+			Name:        "warmup_prework_time",
+			Type:        cpasdk.ConfigFieldTypeString,
+			Default:     "05:00",
+			Description: "上班前自动预热触发时间，24 小时制 HH:MM（默认 05:00）。",
+		},
+		{
+			Name:        "warmup_prework_days",
+			Type:        cpasdk.ConfigFieldTypeString,
+			Default:     "mon-fri",
+			Description: "上班前自动预热生效星期：mon-fri 工作日、daily 每天、weekends 周末，或逗号分隔星期。",
+		},
+		{
+			Name:        "warmup_prework_mode",
+			Type:        cpasdk.ConfigFieldTypeEnum,
+			Default:     "single",
+			EnumValues:  []string{"single", "all", "count"},
+			Description: "上班前预热账号模式：single 仅预热 1 个号，all 预热全部参与号，count 预热指定数量。",
+		},
+		{
+			Name:        "warmup_prework_count",
+			Type:        cpasdk.ConfigFieldTypeInteger,
+			Default:     2,
+			Description: "当 warmup_prework_mode 为 count 时预热的账号数量（1-50，默认 2）。",
+		},
+		{
+			Name:        "warmup_stagger_minutes",
+			Type:        cpasdk.ConfigFieldTypeInteger,
+			Default:     15,
+			Description: "多账号自动预热错峰间隔分钟数（1-180，默认 15 分钟）。",
+		},
+		{
+			Name:        "warmup_model",
+			Type:        cpasdk.ConfigFieldTypeString,
+			Default:     "",
+			Description: "可选：自动预热指定模型 ID；留空自动选择 Gemini 池轻量模型。",
 		},
 	}
 }

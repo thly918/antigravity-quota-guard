@@ -124,7 +124,7 @@ def main():
         assert len(reg["metadata"]["ConfigFields"]) >= 5
 
         mgmt = invoke(plugin_api, "management.register", {})
-        assert len(mgmt["routes"]) == 4, mgmt
+        assert len(mgmt["routes"]) == 7, mgmt
         assert len(mgmt["resources"]) == 1, mgmt
 
         status = invoke(
@@ -133,6 +133,27 @@ def main():
             {"Method": "GET", "Path": "/v0/management/plugins/antigravity-quota-guard/status"},
         )
         assert status["StatusCode"] == 200, status
+
+        ws_body = json.dumps({
+            "prework_enabled": True,
+            "weekly_reset_enabled": True,
+            "timezone": "Asia/Shanghai",
+            "prework_time": "05:00",
+            "prework_days": "mon-fri",
+            "prework_mode": "single",
+            "prework_count": 2,
+            "stagger_minutes": 15,
+        }).encode("utf-8")
+        ws_resp = invoke(
+            plugin_api,
+            "management.handle",
+            {
+                "Method": "POST",
+                "Path": "/v0/management/plugins/antigravity-quota-guard/warmup-settings",
+                "Body": base64.b64encode(ws_body).decode("ascii"),
+            },
+        )
+        assert ws_resp["StatusCode"] == 200, ws_resp
 
         shell = invoke(
             plugin_api,

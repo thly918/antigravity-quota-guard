@@ -35,6 +35,21 @@ func managementRoutes() cpasdk.ManagementRegisterResponse {
 				Path:        managementPrefix + "/enable",
 				Description: "Manually enable an auto-disabled or manually-disabled Antigravity credential.",
 			},
+			{
+				Method:      http.MethodPost,
+				Path:        managementPrefix + "/warmup-settings",
+				Description: "Update and persist automatic pre-work 5h and weekly-reset warmup settings.",
+			},
+			{
+				Method:      http.MethodPost,
+				Path:        managementPrefix + "/warmup",
+				Description: "Manually trigger warmup for a single account or run the pre-work batch strategy now.",
+			},
+			{
+				Method:      http.MethodPost,
+				Path:        managementPrefix + "/warmup-account",
+				Description: "Toggle whether an account participates in automatic warmup schedules.",
+			},
 		},
 		Resources: []cpasdk.ResourceRouteDescriptor{
 			{
@@ -56,12 +71,14 @@ type accountStatusItem struct {
 	Disabled        bool                   `json:"disabled"`
 	ManagedDisabled *ManagedDisabledRecord `json:"managed_disabled,omitempty"`
 	Runtime         *AccountRuntimeState   `json:"runtime,omitempty"`
+	Warmup          *AccountWarmupState    `json:"warmup,omitempty"`
 }
 
 type statusResponse struct {
 	PluginID           string              `json:"plugin_id"`
 	Version            string              `json:"version"`
 	Config             Config              `json:"config"`
+	Warmup             warmupStatusSummary `json:"warmup"`
 	HostError          string              `json:"host_error,omitempty"`
 	ACPRoot            string              `json:"acp_root,omitempty"`
 	ACPError           string              `json:"acp_error,omitempty"`
@@ -156,6 +173,66 @@ func handleManagement(engine *GuardEngine, req cpasdk.ManagementRequest) cpasdk.
 		return jsonResp(http.StatusOK, map[string]any{"ok": true})
 	}
 
+	if method == http.MethodPost && matchesManagementSubpath(req.Path, "/warmup-settings") {
+		if engine == nil {
+			return jsonResp(http.StatusServiceUnavailable, map[string]string{"error": "plugin not initialized"})
+		}
+		var body WarmupSettings
+		if err := json.Unmarshal(req.Body, &body); err != nil {
+			return jsonResp(http.StatusBadRequest, map[string]string{"error": "invalid warmup settings JSON: " + err.Error()})
+		}
+		saved, err := engine.UpdateWarmupSettings(body)
+		if err != nil {
+			return jsonResp(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
+		return jsonResp(http.StatusOK, map[string]any{"ok": true, "settings": saved})
+	}
+
+	if method == http.MethodPost && matchesManagementSubpath(req.Path, "/warmup") {
+		if engine == nil {
+			return jsonResp(http.StatusServiceUnavailable, map[string]string{"error": "plugin not initialized"})
+		}
+		var body struct {
+			AuthID string `json:"auth_id"`
+			Mode   string `json:"mode"`
+		}
+		_ = json.Unmarshal(req.Body, &body)
+		if strings.EqualFold(strings.TrimSpace(body.Mode), "prework_now") {
+			if err := engine.TriggerPreworkBatchNow(); err != nil {
+				return jsonResp(http.StatusBadRequest, map[string]string{"error": err.Error()})
+			}
+			return jsonResp(http.StatusOK, map[string]any{"ok": true, "mode": "prework_now"})
+		}
+		if strings.TrimSpace(body.AuthID) == "" {
+			return jsonResp(http.StatusBadRequest, map[string]string{"error": "auth_id or mode=prework_now is required"})
+		}
+		res, err := engine.ManualWarmupAccount(engine.rootCtx, body.AuthID)
+		if err != nil {
+			return jsonResp(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
+		return jsonResp(http.StatusOK, map[string]any{"ok": true, "result": res})
+	}
+
+	if method == http.MethodPost && matchesManagementSubpath(req.Path, "/warmup-account") {
+		if engine == nil {
+			return jsonResp(http.StatusServiceUnavailable, map[string]string{"error": "plugin not initialized"})
+		}
+		var body struct {
+			AuthID string `json:"auth_id"`
+			Paused bool   `json:"paused"`
+		}
+		if err := json.Unmarshal(req.Body, &body); err != nil {
+			return jsonResp(http.StatusBadRequest, map[string]string{"error": "invalid request JSON"})
+		}
+		if strings.TrimSpace(body.AuthID) == "" {
+			return jsonResp(http.StatusBadRequest, map[string]string{"error": "auth_id is required"})
+		}
+		if err := engine.SetAccountWarmupPaused(body.AuthID, body.Paused); err != nil {
+			return jsonResp(http.StatusBadRequest, map[string]string{"error": err.Error()})
+		}
+		return jsonResp(http.StatusOK, map[string]any{"ok": true, "paused": body.Paused})
+	}
+
 	if method == http.MethodGet && isResourceShellPath(req.Path) {
 		return cpasdk.ManagementResponse{
 			StatusCode: http.StatusOK,
@@ -188,6 +265,7 @@ func (e *GuardEngine) buildStatusResponse() statusResponse {
 		}
 	}
 	e.mu.Unlock()
+	warmupMap := e.store.WarmupAccountsSnapshot()
 
 	providers := make(map[string]int)
 	skippedRuntime := 0
@@ -224,6 +302,10 @@ func (e *GuardEngine) buildStatusResponse() statusResponse {
 				if rt, ok := rtCopy[stateKey]; ok {
 					rtVal := rt
 					item.Runtime = &rtVal
+				}
+				if aw, ok := warmupMap[stateKey]; ok {
+					awVal := aw
+					item.Warmup = &awVal
 				}
 				accounts = append(accounts, item)
 			}
@@ -271,6 +353,10 @@ func (e *GuardEngine) buildStatusResponse() statusResponse {
 			rtVal := rt
 			item.Runtime = &rtVal
 		}
+		if aw, ok := warmupMap[stateKey]; ok {
+			awVal := aw
+			item.Warmup = &awVal
+		}
 		accounts = append(accounts, item)
 	}
 
@@ -291,6 +377,7 @@ func (e *GuardEngine) buildStatusResponse() statusResponse {
 		PluginID:           pluginID,
 		Version:            pluginVersion,
 		Config:             e.cfg,
+		Warmup:             e.buildWarmupStatusSummary(e.now()),
 		HostError:          hostErr,
 		ACPRoot:            acpRoot,
 		ACPError:           acpErr,
@@ -328,21 +415,30 @@ const dashboardHTML = `<!doctype html>
   :root { color-scheme: light dark; --bg:#0f172a; --card:#1e293b; --fg:#f1f5f9; --muted:#94a3b8; --border:#334155; --ok:#22c55e; --warn:#f59e0b; --err:#ef4444; --btn:#3b82f6; --acp:#38bdf8; --relay:#a78bfa; }
   @media (prefers-color-scheme: light) { :root { --bg:#f8fafc; --card:#ffffff; --fg:#0f172a; --muted:#64748b; --border:#e2e8f0; --acp:#0284c7; --relay:#7c3aed; } }
   body { margin:0; padding:16px; font:14px/1.5 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif; background:var(--bg); color:var(--fg); }
-  .wrap { max-width:1080px; margin:0 auto; }
+  .wrap { max-width:1180px; margin:0 auto; }
   h1 { font-size:20px; margin:0 0 6px; }
+  h2 { font-size:15px; margin:0; }
   .sub { color:var(--muted); margin:0 0 12px; font-size:13px; }
   .bar { display:flex; gap:8px; flex-wrap:wrap; margin-bottom:10px; align-items:center; }
   .env { color:var(--muted); font-size:12px; margin-bottom:12px; display:flex; gap:12px; flex-wrap:wrap; }
-  input, button { padding:6px 12px; border-radius:6px; border:1px solid var(--border); background:var(--card); color:var(--fg); font:inherit; }
+  input, select, button { padding:6px 10px; border-radius:6px; border:1px solid var(--border); background:var(--card); color:var(--fg); font:inherit; }
+  input[type="checkbox"] { width:16px; height:16px; padding:0; accent-color:var(--btn); cursor:pointer; }
+  input[type="number"] { width:72px; }
   button { cursor:pointer; background:var(--btn); color:#fff; border-color:transparent; }
   button:disabled { opacity:.6; cursor:not-allowed; }
   button.sec { background:var(--card); color:var(--fg); border-color:var(--border); }
-  .hidden { display:none; }
+  .hidden { display:none !important; }
   .notice { padding:10px 12px; border-radius:8px; margin-bottom:12px; font-size:13px; border:1px solid var(--border); background:var(--card); }
   .notice.err { border-color:var(--err); color:var(--err); }
   .notice.ok { border-color:var(--ok); color:var(--ok); }
   .card { background:var(--card); border:1px solid var(--border); border-radius:10px; padding:14px; margin-bottom:16px; overflow-x:auto; }
-  table { width:100%; border-collapse:collapse; min-width:640px; }
+  .warmup-head { display:flex; justify-content:space-between; align-items:center; gap:12px; flex-wrap:wrap; margin-bottom:10px; }
+  .switches { display:flex; gap:18px; flex-wrap:wrap; margin-bottom:10px; }
+  .sw { display:inline-flex; align-items:center; gap:8px; font-weight:600; cursor:pointer; user-select:none; }
+  .w-grid { display:flex; gap:10px; flex-wrap:wrap; align-items:flex-end; }
+  .field { display:flex; flex-direction:column; gap:4px; font-size:12px; color:var(--muted); }
+  .field input, .field select { font-size:13px; color:var(--fg); }
+  table { width:100%; border-collapse:collapse; min-width:780px; }
   th, td { text-align:left; padding:8px; border-bottom:1px solid var(--border); vertical-align:top; }
   th { white-space:nowrap; font-size:13px; color:var(--muted); }
   .badge { display:inline-block; padding:2px 8px; border-radius:999px; font-size:12px; font-weight:600; white-space:nowrap; }
@@ -361,7 +457,7 @@ const dashboardHTML = `<!doctype html>
 <body>
 <div class="wrap">
   <h1>Antigravity Quota Guard · 反重力额度守卫</h1>
-  <p class="sub">支持 ECPA ACP · AgyRelay · 原生 OAuth ｜ 零空转 · 429 触发确认 · Gemini 5h/周限额自动禁用 · 到点零请求自动启用</p>
+  <p class="sub">支持 ECPA ACP · AgyRelay · 原生 OAuth ｜ 零空转 · 429/0-Token 触发确认 · Gemini 5h/周限额自动禁用与恢复 · 上班前 5h 与周限刷新自动预热</p>
   <form id="authForm" class="bar">
     <input id="key" class="hidden" type="password" placeholder="管理密钥 / Management key" autocomplete="off" />
     <button id="refreshBtn" type="submit">刷新 / Refresh</button>
@@ -371,10 +467,45 @@ const dashboardHTML = `<!doctype html>
   </form>
   <div id="envInfo" class="env"></div>
   <div id="notice" class="notice hidden"></div>
+
+  <div id="warmupCard" class="card">
+    <div class="warmup-head">
+      <h2>自动预热控制 · Auto Warmup</h2>
+      <span id="wSummary" class="muted"></span>
+    </div>
+    <div class="switches">
+      <label class="sw"><input id="wPreworkEnabled" type="checkbox" />上班前 5h 自动预热</label>
+      <label class="sw"><input id="wWeeklyEnabled" type="checkbox" />周限刷新自动预热</label>
+    </div>
+    <div class="w-grid">
+      <label class="field">预热时间<input id="wTime" type="time" value="05:00" /></label>
+      <label class="field">生效周期
+        <select id="wDays">
+          <option value="mon-fri">工作日 (周一至周五)</option>
+          <option value="daily">每天</option>
+          <option value="weekends">周末</option>
+        </select>
+      </label>
+      <label class="field">上班预热账号数
+        <select id="wMode">
+          <option value="single">仅预热 1 个号</option>
+          <option value="all">预热多个：全部参与号</option>
+          <option value="count">预热多个：指定数量</option>
+        </select>
+      </label>
+      <label id="wCountWrap" class="field hidden">指定数量<input id="wCount" type="number" min="1" max="50" value="2" /></label>
+      <label class="field">多号错峰(分)<input id="wStagger" type="number" min="1" max="180" value="15" /></label>
+      <label class="field">时区<input id="wTz" type="text" value="Asia/Shanghai" style="width:130px" /></label>
+      <label class="field">指定模型(选填)<input id="wModel" type="text" placeholder="留空自动选 Gemini 轻量模型" style="width:200px" /></label>
+      <button id="saveWarmupBtn" type="button">保存预热设置</button>
+      <button id="runPreworkNowBtn" class="sec" type="button">按策略立即预热一次</button>
+    </div>
+  </div>
+
   <div class="card">
     <table>
-      <thead><tr><th>来源 / Source</th><th>账号 / Account</th><th>状态 / Status</th><th>额度快照 / Quota</th><th>自动启用 / Re-enable</th><th>操作 / Actions</th></tr></thead>
-      <tbody id="rows"><tr><td colspan="6" class="muted">正在加载... / Loading...</td></tr></tbody>
+      <thead><tr><th>来源 / Source</th><th>账号 / Account</th><th>状态 / Status</th><th>额度快照 / Quota</th><th>自动启用 / Re-enable</th><th>预热 / Warmup</th><th>操作 / Actions</th></tr></thead>
+      <tbody id="rows"><tr><td colspan="7" class="muted">正在加载... / Loading...</td></tr></tbody>
     </table>
   </div>
   <div class="card">
@@ -390,6 +521,20 @@ const checkAllBtn = document.getElementById('checkAllBtn');
 const toggleKeyBtn = document.getElementById('toggleKeyBtn');
 const noticeEl = document.getElementById('notice');
 const envEl = document.getElementById('envInfo');
+const warmupCard = document.getElementById('warmupCard');
+const wPreworkEnabled = document.getElementById('wPreworkEnabled');
+const wWeeklyEnabled = document.getElementById('wWeeklyEnabled');
+const wTime = document.getElementById('wTime');
+const wDays = document.getElementById('wDays');
+const wMode = document.getElementById('wMode');
+const wCountWrap = document.getElementById('wCountWrap');
+const wCount = document.getElementById('wCount');
+const wStagger = document.getElementById('wStagger');
+const wTz = document.getElementById('wTz');
+const wModel = document.getElementById('wModel');
+const wSummary = document.getElementById('wSummary');
+const saveWarmupBtn = document.getElementById('saveWarmupBtn');
+const runPreworkNowBtn = document.getElementById('runPreworkNowBtn');
 
 function headers() {
   const k = keyInput.value.trim();
@@ -420,7 +565,93 @@ function sourceBadge(src) {
   if (src === 'agy-relay') return el('span', { className: 'badge b-relay' }, 'AgyRelay');
   return el('span', { className: 'badge b-native' }, 'Native OAuth');
 }
-async function load(manual) {
+function validTime(iso) {
+  return iso && !iso.startsWith('0001-01-01') && !iso.startsWith('1970-01-01');
+}
+function syncCountVisibility() {
+  if (wMode.value === 'count') wCountWrap.classList.remove('hidden');
+  else wCountWrap.classList.add('hidden');
+}
+function ensureSelectOption(sel, val) {
+  if (!val) return;
+  for (let i = 0; i < sel.options.length; i++) {
+    if (sel.options[i].value === val) { sel.value = val; return; }
+  }
+  const opt = el('option', { value: val }, val);
+  sel.appendChild(opt);
+  sel.value = val;
+}
+function applyWarmupUI(w, force) {
+  if (!w || !w.settings) return;
+  const s = w.settings;
+  const parts = [];
+  if (w.next_prework_at) parts.push('下次上班预热: ' + w.next_prework_at);
+  else parts.push(s.prework_enabled ? '上班前预热已开启' : '上班前预热已关闭');
+  parts.push('周限刷新: ' + (s.weekly_reset_enabled ? '开' : '关'));
+  if (w.pending_count) parts.push('周限待预热队列: ' + w.pending_count);
+  if (w.prework_batch && !w.prework_batch.completed) {
+    parts.push('批次进行中: ' + w.prework_batch.satisfied + '/' + w.prework_batch.target_count);
+  }
+  wSummary.textContent = parts.join(' | ');
+
+  if (!force && warmupCard.contains(document.activeElement)) return;
+  wPreworkEnabled.checked = !!s.prework_enabled;
+  wWeeklyEnabled.checked = !!s.weekly_reset_enabled;
+  wTime.value = s.prework_time || '05:00';
+  ensureSelectOption(wDays, s.prework_days || 'mon-fri');
+  wMode.value = s.prework_mode || 'single';
+  wCount.value = String(s.prework_count || 2);
+  wStagger.value = String(s.stagger_minutes || 15);
+  wTz.value = s.timezone || 'Asia/Shanghai';
+  wModel.value = s.model || '';
+  syncCountVisibility();
+}
+function readWarmupPayload() {
+  return {
+    prework_enabled: wPreworkEnabled.checked,
+    weekly_reset_enabled: wWeeklyEnabled.checked,
+    prework_time: (wTime.value || '05:00').trim(),
+    prework_days: wDays.value,
+    prework_mode: wMode.value,
+    prework_count: Math.max(1, parseInt(wCount.value || '2', 10) || 2),
+    stagger_minutes: Math.max(1, parseInt(wStagger.value || '15', 10) || 15),
+    timezone: (wTz.value || 'Asia/Shanghai').trim(),
+    model: wModel.value.trim()
+  };
+}
+async function saveWarmupSettings(btn) {
+  const orig = btn ? btn.textContent : '';
+  if (btn) { btn.disabled = true; btn.textContent = '保存中...'; }
+  try {
+    const r = await fetch(API + '/warmup-settings', {
+      method: 'POST',
+      headers: headers(),
+      body: JSON.stringify(readWarmupPayload())
+    });
+    const text = await r.text();
+    let data = {};
+    try { data = JSON.parse(text); } catch (_) {}
+    if (!r.ok) {
+      showNotice('保存预热设置失败（HTTP ' + r.status + '）：' + (data.error || text), 'err');
+    } else {
+      showNotice('预热设置已保存并立即生效', 'ok');
+    }
+    await load(false, true);
+  } catch (err) {
+    showNotice('保存预热设置异常：' + String(err), 'err');
+  } finally {
+    if (btn) { btn.disabled = false; btn.textContent = orig; }
+  }
+}
+function warmupStatusLabel(s) {
+  if (s === 'succeeded') return '成功';
+  if (s === 'skipped_active') return '已跳过(运行中)';
+  if (s === 'dry_run') return '试运行';
+  if (s === 'quota_exhausted') return '额度耗尽';
+  if (s === 'failed') return '失败';
+  return s || '';
+}
+async function load(manual, forceWarmupSync) {
   const tbody = document.getElementById('rows');
   const logs = document.getElementById('logs');
   refreshBtn.disabled = true;
@@ -438,7 +669,7 @@ async function load(manual) {
         showNotice('加载状态失败：HTTP ' + r.status, 'err');
       }
       const tr = el('tr');
-      tr.appendChild(el('td', { colspan: '6', className: 'muted' }, 'HTTP ' + r.status));
+      tr.appendChild(el('td', { colspan: '7', className: 'muted' }, 'HTTP ' + r.status));
       tbody.appendChild(tr);
       return;
     }
@@ -459,12 +690,14 @@ async function load(manual) {
       envEl.appendChild(el('span', null, 'agy CLI: ' + d.agy_error));
     }
 
+    applyWarmupUI(d.warmup, !!forceWarmupSync);
+
     const errs = [d.host_error, d.acp_error, d.agy_error].filter(Boolean);
     if (errs.length) {
       showNotice(errs.join(' | '), 'err');
     } else if (manual) {
       showNotice('已连接并刷新成功（' + nowText + '），共检测到 ' + (d.accounts ? d.accounts.length : 0) + ' 个反重力账号。', 'ok');
-    } else {
+    } else if (!forceWarmupSync) {
       showNotice('');
     }
 
@@ -472,7 +705,7 @@ async function load(manual) {
       const tr = el('tr');
       const provs = d.providers_summary ? Object.keys(d.providers_summary).map(k => k + ':' + d.providers_summary[k]).join(', ') : '';
       const emptyMsg = '未发现 Antigravity 账号（CPA 共加载 ' + (d.total_auth_files || 0) + ' 个凭据' + (provs ? '：' + provs : '') + '）';
-      tr.appendChild(el('td', { colspan: '6', className: 'muted' }, emptyMsg));
+      tr.appendChild(el('td', { colspan: '7', className: 'muted' }, emptyMsg));
       tbody.appendChild(tr);
     } else {
       d.accounts.forEach(a => {
@@ -505,9 +738,13 @@ async function load(manual) {
           if (g.five_hour) parts.push('5h: ' + g.five_hour.remaining_percent + '%');
           if (g.weekly) parts.push('周: ' + g.weekly.remaining_percent + '%');
           tdQ.appendChild(el('div', null, parts.join(' / ')));
-          const rst = (g.five_hour && g.five_hour.reset_at) || (g.weekly && g.weekly.reset_at);
-          if (rst && !rst.startsWith('1970-01-01')) tdQ.appendChild(el('div', { className: 'muted' }, '重置: ' + new Date(rst).toLocaleString()));
-          if (a.runtime && a.runtime.last_probe_at) {
+          if (g.five_hour && validTime(g.five_hour.reset_at)) {
+            tdQ.appendChild(el('div', { className: 'muted' }, '5h重置: ' + new Date(g.five_hour.reset_at).toLocaleString()));
+          }
+          if (g.weekly && validTime(g.weekly.reset_at)) {
+            tdQ.appendChild(el('div', { className: 'muted' }, '周重置: ' + new Date(g.weekly.reset_at).toLocaleString()));
+          }
+          if (a.runtime && validTime(a.runtime.last_probe_at)) {
             tdQ.appendChild(el('div', { className: 'muted' }, '检测于 ' + new Date(a.runtime.last_probe_at).toLocaleTimeString()));
           }
         } else {
@@ -520,13 +757,37 @@ async function load(manual) {
 
         tr.appendChild(el('td', null, a.managed_disabled ? new Date(a.managed_disabled.enable_at).toLocaleString() : '-'));
 
+        const tdW = el('td');
+        const paused = !!(a.warmup && a.warmup.paused);
+        tdW.appendChild(el('span', { className: 'badge ' + (paused ? 'b-native' : 'b-ok') }, paused ? '已暂停预热' : '参与预热'));
+        if (a.warmup && validTime(a.warmup.last_warmup_at)) {
+          tdW.appendChild(el('div', { className: 'muted' },
+            '上次: ' + warmupStatusLabel(a.warmup.last_warmup_status) +
+            ' (' + new Date(a.warmup.last_warmup_at).toLocaleTimeString() + ')'
+          ));
+          if (a.warmup.last_warmup_model) {
+            tdW.appendChild(el('div', { className: 'muted' }, '模型: ' + a.warmup.last_warmup_model));
+          }
+        }
+        if (a.warmup && validTime(a.warmup.last_weekly_reset_at)) {
+          tdW.appendChild(el('div', { className: 'muted' }, '已处理周限: ' + new Date(a.warmup.last_weekly_reset_at).toLocaleDateString()));
+        }
+        tr.appendChild(tdW);
+
         const tdOp = el('td');
         const opsWrap = el('div', { className: 'ops' });
         if (a.managed_disabled || a.disabled) {
           const enBtn = el('button', { type: 'button' }, '立即启用');
           enBtn.addEventListener('click', () => postAction('/enable', { auth_id: a.auth_id }, enBtn));
           opsWrap.appendChild(enBtn);
+        } else {
+          const wmBtn = el('button', { type: 'button' }, '立即预热');
+          wmBtn.addEventListener('click', () => postAction('/warmup', { auth_id: a.auth_id }, wmBtn));
+          opsWrap.appendChild(wmBtn);
         }
+        const tgBtn = el('button', { type: 'button', className: 'sec' }, paused ? '恢复预热' : '暂停预热');
+        tgBtn.addEventListener('click', () => postAction('/warmup-account', { auth_id: a.auth_id, paused: !paused }, tgBtn));
+        opsWrap.appendChild(tgBtn);
         const chkBtn = el('button', { type: 'button', className: 'sec' }, '单号检测');
         chkBtn.addEventListener('click', () => postAction('/check', { auth_id: a.auth_id }, chkBtn));
         opsWrap.appendChild(chkBtn);
@@ -562,10 +823,16 @@ async function postAction(path, payload, btn) {
       showNotice('操作失败（HTTP ' + r.status + '）：' + (data.error || text), 'err');
     } else if (path === '/check-all' && data.summary) {
       showNotice('错峰初始化检测完成：成功 ' + data.summary.probed + ' 个，失败 ' + data.summary.failed + ' 个，跳过禁用 ' + data.summary.skipped + ' 个。', data.summary.failed ? 'err' : 'ok');
+    } else if (path === '/warmup' && data.result) {
+      showNotice(data.result.message || '预热完成', data.result.status === 'failed' || data.result.status === 'quota_exhausted' ? 'err' : 'ok');
+    } else if (path === '/warmup' && data.mode === 'prework_now') {
+      showNotice('已提交预热批次，后台将按错峰策略依次执行', 'ok');
+    } else if (path === '/warmup-account') {
+      showNotice(data.paused ? '已暂停该账号自动预热' : '已恢复该账号自动预热', 'ok');
     } else {
       showNotice('操作成功', 'ok');
     }
-    await load(false);
+    await load(false, false);
   } catch (err) {
     showNotice('操作异常：' + String(err), 'err');
   } finally {
@@ -573,10 +840,16 @@ async function postAction(path, payload, btn) {
     btn.textContent = orig;
   }
 }
-document.getElementById('authForm').addEventListener('submit', e => { e.preventDefault(); load(true); });
+document.getElementById('authForm').addEventListener('submit', e => { e.preventDefault(); load(true, false); });
 checkAllBtn.addEventListener('click', () => postAction('/check-all', {}, checkAllBtn));
 toggleKeyBtn.addEventListener('click', () => { keyInput.classList.toggle('hidden'); if (!keyInput.classList.contains('hidden')) keyInput.focus(); });
-load(false);
+wMode.addEventListener('change', () => { syncCountVisibility(); saveWarmupSettings(null); });
+wDays.addEventListener('change', () => saveWarmupSettings(null));
+wPreworkEnabled.addEventListener('change', () => saveWarmupSettings(null));
+wWeeklyEnabled.addEventListener('change', () => saveWarmupSettings(null));
+saveWarmupBtn.addEventListener('click', () => saveWarmupSettings(saveWarmupBtn));
+runPreworkNowBtn.addEventListener('click', () => postAction('/warmup', { mode: 'prework_now' }, runPreworkNowBtn));
+load(false, true);
 </script>
 </body>
 </html>`

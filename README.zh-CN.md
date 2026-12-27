@@ -13,6 +13,10 @@
 - **严格隔离手动禁用**：托管状态持久化在本地 JSON 文件，重启不丢失；绝不误启用你手动禁用的账号。
 - **可选活跃流量懒探测**：`active_lazy_probe` 默认 `false`，开启后仅在账号有真实流量且超过冷却分钟数时单号顺手查 1 次，空闲时依然 0 请求。
 - **风控熔断**：遇到 `403 VALIDATION_REQUIRED` / `TOS_VIOLATION` 立即熔断停止探测，不反复重试。
+- **自动预热（v0.3.0）**：面板内置两个独立开关并即时持久化生效：
+  - **上班前 5h 自动预热**：默认 `05:00`（`Asia/Shanghai`、工作日 `mon-fri`），支持选择 **仅预热 1 个号 (`single`) / 指定数量 (`count`) / 全部参与号 (`all`)**，多号自动错峰并支持 5h 运行中智能跳过。
+  - **周限刷新自动预热**：支持周限耗尽自动启用后预热，以及可用账号本地快照 `weekly.reset_at` 到期后自动预热（零轮询）。
+  - 支持在账号行单独「立即预热」或「暂停/恢复预热」。
 
 ## 管理页面与安全说明
 
@@ -20,7 +24,11 @@
 - 受管理密钥保护的接口：
   - `GET /v0/management/plugins/antigravity-quota-guard/status`
   - `POST /v0/management/plugins/antigravity-quota-guard/check`
+  - `POST /v0/management/plugins/antigravity-quota-guard/check-all`
   - `POST /v0/management/plugins/antigravity-quota-guard/enable`
+  - `POST /v0/management/plugins/antigravity-quota-guard/warmup-settings`
+  - `POST /v0/management/plugins/antigravity-quota-guard/warmup`
+  - `POST /v0/management/plugins/antigravity-quota-guard/warmup-account`
 - 绝不在状态接口或日志中输出 `access_token`、`refresh_token` 或原始凭据 JSON。
 
 ## 安装方式

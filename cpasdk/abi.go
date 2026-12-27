@@ -28,6 +28,8 @@ const (
 	MethodHostAuthGet              = "host.auth.get"
 	MethodHostAuthSave             = "host.auth.save"
 	MethodHostRoutingResetCooldown = "host.routing.reset_cooldown"
+	MethodHostModelExecute         = "host.model.execute"
+	MethodHostModelCatalog         = "host.model.catalog"
 )
 
 type Envelope struct {
