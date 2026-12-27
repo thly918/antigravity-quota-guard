@@ -463,6 +463,7 @@ const dashboardHTML = `<!doctype html>
     <button id="refreshBtn" type="submit">刷新 / Refresh</button>
     <button id="checkAllBtn" class="sec" type="button">初始化检测全部启用账号</button>
     <button id="toggleKeyBtn" class="sec" type="button">手动密钥</button>
+    <button id="langBtn" class="sec" type="button">EN</button>
     <span id="meta" class="muted"></span>
   </form>
   <div id="envInfo" class="env"></div>
@@ -513,6 +514,37 @@ const dashboardHTML = `<!doctype html>
     <div id="logs" class="log"></div>
   </div>
 </div>
+<script>
+const I18N = {" | 周限额=": " | Weekly=", " | 已更新 ": " | Updated ", " | 活跃懒探测=": " | Lazy probe=", " | 监控池=": " | Pool=", " | 试运行": " | Dry run", " 个。": ".", " 个凭据": " credentials", " 个反重力账号。": " Antigravity accounts.", " 个，失败 ": ", failed ", " 个，跳过禁用 ": ", skipped (disabled) ", "5h重置: ": "5h reset: ", "ECPA ACP 目录: ": "ECPA ACP dir: ", "上次: ": "Last: ", "上班前预热已关闭": "Pre-work warmup off", "上班前预热已开启": "Pre-work warmup on", "下次上班预热: ": "Next pre-work warmup: ", "保存中...": "Saving...", "保存预热设置失败（HTTP ": "Failed to save warmup settings (HTTP ", "保存预热设置异常：": "Error saving warmup settings: ", "关": "Off", "开": "On", "刷新 / Refresh": "Refresh", "刷新中...": "Refreshing...", "加载状态失败：HTTP ": "Failed to load status: HTTP ", "单号检测": "Check", "参与预热": "Warmup on", "周: ": "Wk: ", "周重置: ": "Weekly reset: ", "周限刷新: ": "Weekly-reset warmup: ", "周限待预热队列: ": "Weekly warmup queue: ", "失败": "Failed", "尚未触发探测": "Not probed yet", "已处理周限: ": "Weekly handled: ", "已恢复该账号自动预热": "Auto warmup resumed for this account", "已提交预热批次，后台将按错峰策略依次执行": "Warmup batch submitted; accounts run in the background with staggering", "已暂停该账号自动预热": "Auto warmup paused for this account", "已暂停预热": "Warmup paused", "已跳过(运行中)": "Skipped (active)", "已连接并刷新成功（": "Connected and refreshed (", "恢复预热": "Resume warmup", "成功": "Succeeded", "手动禁用": "Manually disabled", "执行中...": "Working...", "批次进行中: ": "Batch running: ", "操作失败（HTTP ": "Action failed (HTTP ", "操作异常：": "Action error: ", "操作成功": "Done", "暂停预热": "Pause warmup", "暂无事件 / No events yet": "No events yet", "未发现 Antigravity 账号（CPA 共加载 ": "No Antigravity accounts found (CPA loaded ", "未发现（可在插件配置填 acp_root_dir）": "not found (set acp_root_dir in plugin config)", "检测于 ": "Checked ", "模型: ": "Model: ", "正常启用": "Enabled", "立即启用": "Enable now", "立即预热": "Warm up now", "网络请求失败：": "Network error: ", "自动禁用 (": "Auto-disabled (", "试运行": "Dry run", "错峰初始化检测完成：成功 ": "Staggered check finished: ok ", "需要管理密钥认证（HTTP ": "Management key required (HTTP ", "预热完成": "Warmup finished", "预热设置已保存并立即生效": "Warmup settings saved and applied", "额度耗尽": "Quota exhausted", "（单活账号）": " (single active account)", "（多账号池已开）": " (account pool on)", "），共检测到 ": "), detected ", "）：请在上方输入 CPA 管理密钥后点刷新。": "): enter the CPA management key above and refresh.", "Antigravity Quota Guard · 反重力额度守卫": "Antigravity Quota Guard", "支持 ECPA ACP · AgyRelay · 原生 OAuth ｜ 零空转 · 429/0-Token 触发确认 · Gemini 5h/周限额自动禁用与恢复 · 上班前 5h 与周限刷新自动预热": "ECPA ACP · AgyRelay · Native OAuth | zero idle polling · 429/0-token triggered confirmation · Gemini 5h/weekly auto disable & re-enable · pre-work 5h and weekly-reset auto warmup", "初始化检测全部启用账号": "Check all enabled accounts", "手动密钥": "Manual key", "自动预热控制 · Auto Warmup": "Auto Warmup", "上班前 5h 自动预热": "Pre-work 5h auto warmup", "周限刷新自动预热": "Weekly-reset auto warmup", "预热时间": "Warmup time", "生效周期": "Schedule", "工作日 (周一至周五)": "Weekdays (Mon-Fri)", "每天": "Every day", "周末": "Weekends", "上班预热账号数": "Accounts to warm up", "仅预热 1 个号": "Only 1 account", "预热多个：全部参与号": "Multiple: all participating", "预热多个：指定数量": "Multiple: fixed count", "指定数量": "Count", "多号错峰(分)": "Stagger (min)", "时区": "Timezone", "指定模型(选填)": "Model (optional)", "保存预热设置": "Save warmup settings", "按策略立即预热一次": "Run warmup per policy now", "来源 / Source": "Source", "账号 / Account": "Account", "状态 / Status": "Status", "额度快照 / Quota": "Quota", "自动启用 / Re-enable": "Re-enable", "预热 / Warmup": "Warmup", "操作 / Actions": "Actions", "正在加载... / Loading...": "Loading...", "事件日志 / Audit Log": "Audit Log", "管理密钥 / Management key": "Management key", "留空自动选 Gemini 轻量模型": "Leave empty to auto-pick a light Gemini model"};
+const ACTIONS_EN = {auto_disabled:'Auto-disabled',auto_enabled:'Auto-enabled',manual_enabled:'Manually enabled',manual_enabled_detected:'Manual enable detected',startup_initialized:'Startup initialized',warmup_succeeded:'Warmup succeeded',warmup_failed:'Warmup failed',warmup_skipped_active:'Warmup skipped (5h active)',warmup_dry_run:'Warmup dry run',warmup_quota_exhausted:'Warmup hit quota',warmup_circuit_broken:'Warmup circuit broken',warmup_settings_updated:'Warmup settings updated',warmup_prework_scheduled:'Pre-work warmup scheduled',warmup_prework_completed:'Pre-work warmup completed',warmup_weekly_scheduled:'Weekly warmup scheduled',warmup_batch_triggered:'Warmup batch triggered',warmup_account_paused:'Account warmup paused',warmup_account_resumed:'Account warmup resumed',probe_failed:'Probe failed',auto_disable_failed:'Auto-disable failed',auto_enable_failed:'Auto-enable failed',dry_run_would_disable:'Dry run: would disable'};
+let LANG = 'zh';
+try { LANG = localStorage.getItem('aqg_lang') || ''; } catch (_) {}
+if (LANG !== 'zh' && LANG !== 'en') LANG = (navigator.language || 'zh').toLowerCase().startsWith('zh') ? 'zh' : 'en';
+function T(s) { return LANG === 'en' && I18N[s] !== undefined ? I18N[s] : s; }
+function applyStaticI18n() {
+  document.documentElement.lang = LANG === 'en' ? 'en' : 'zh-CN';
+  const skip = ['rows','logs','envInfo','notice','meta','wSummary'];
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const nodes = [];
+  while (walker.nextNode()) nodes.push(walker.currentNode);
+  nodes.forEach(n => {
+    const p = n.parentElement;
+    if (!p || p.closest('script') || skip.some(id => p.closest('#' + id))) return;
+    if (n._zh === undefined) n._zh = n.nodeValue;
+    const trimmed = n._zh.trim();
+    if (!trimmed) return;
+    const out = LANG === 'en' && I18N[trimmed] !== undefined ? I18N[trimmed] : trimmed;
+    const lead = n._zh.match(/^\s*/)[0], trail = n._zh.match(/\s*$/)[0];
+    n.nodeValue = out === trimmed ? n._zh : lead + out + trail;
+  });
+  document.querySelectorAll('[placeholder]').forEach(i => {
+    if (i._zhPh === undefined) i._zhPh = i.getAttribute('placeholder');
+    i.setAttribute('placeholder', T(i._zhPh));
+  });
+  const lb = document.getElementById('langBtn');
+  if (lb) lb.textContent = LANG === 'en' ? '\u4e2d\u6587' : 'EN';
+}
+</script>
 <script>
 const API = '/v0/management/plugins/antigravity-quota-guard';
 const keyInput = document.getElementById('key');
@@ -585,12 +617,12 @@ function applyWarmupUI(w, force) {
   if (!w || !w.settings) return;
   const s = w.settings;
   const parts = [];
-  if (w.next_prework_at) parts.push('下次上班预热: ' + w.next_prework_at);
-  else parts.push(s.prework_enabled ? '上班前预热已开启' : '上班前预热已关闭');
-  parts.push('周限刷新: ' + (s.weekly_reset_enabled ? '开' : '关'));
-  if (w.pending_count) parts.push('周限待预热队列: ' + w.pending_count);
+  if (w.next_prework_at) parts.push(T('下次上班预热: ') + w.next_prework_at);
+  else parts.push(s.prework_enabled ? T('上班前预热已开启') : T('上班前预热已关闭'));
+  parts.push(T('周限刷新: ') + (s.weekly_reset_enabled ? T('开') : T('关')));
+  if (w.pending_count) parts.push(T('周限待预热队列: ') + w.pending_count);
   if (w.prework_batch && !w.prework_batch.completed) {
-    parts.push('批次进行中: ' + w.prework_batch.satisfied + '/' + w.prework_batch.target_count);
+    parts.push(T('批次进行中: ') + w.prework_batch.satisfied + '/' + w.prework_batch.target_count);
   }
   wSummary.textContent = parts.join(' | ');
 
@@ -621,7 +653,7 @@ function readWarmupPayload() {
 }
 async function saveWarmupSettings(btn) {
   const orig = btn ? btn.textContent : '';
-  if (btn) { btn.disabled = true; btn.textContent = '保存中...'; }
+  if (btn) { btn.disabled = true; btn.textContent = T('保存中...'); }
   try {
     const r = await fetch(API + '/warmup-settings', {
       method: 'POST',
@@ -632,30 +664,30 @@ async function saveWarmupSettings(btn) {
     let data = {};
     try { data = JSON.parse(text); } catch (_) {}
     if (!r.ok) {
-      showNotice('保存预热设置失败（HTTP ' + r.status + '）：' + (data.error || text), 'err');
+      showNotice(T('保存预热设置失败（HTTP ') + r.status + '）：' + (data.error || text), 'err');
     } else {
-      showNotice('预热设置已保存并立即生效', 'ok');
+      showNotice(T('预热设置已保存并立即生效'), 'ok');
     }
     await load(false, true);
   } catch (err) {
-    showNotice('保存预热设置异常：' + String(err), 'err');
+    showNotice(T('保存预热设置异常：') + String(err), 'err');
   } finally {
     if (btn) { btn.disabled = false; btn.textContent = orig; }
   }
 }
 function warmupStatusLabel(s) {
-  if (s === 'succeeded') return '成功';
-  if (s === 'skipped_active') return '已跳过(运行中)';
-  if (s === 'dry_run') return '试运行';
-  if (s === 'quota_exhausted') return '额度耗尽';
-  if (s === 'failed') return '失败';
+  if (s === 'succeeded') return T('成功');
+  if (s === 'skipped_active') return T('已跳过(运行中)');
+  if (s === 'dry_run') return T('试运行');
+  if (s === 'quota_exhausted') return T('额度耗尽');
+  if (s === 'failed') return T('失败');
   return s || '';
 }
 async function load(manual, forceWarmupSync) {
   const tbody = document.getElementById('rows');
   const logs = document.getElementById('logs');
   refreshBtn.disabled = true;
-  refreshBtn.textContent = '刷新中...';
+  refreshBtn.textContent = T('刷新中...');
   try {
     const r = await fetch(API + '/status', { headers: headers() });
     tbody.textContent = '';
@@ -664,9 +696,9 @@ async function load(manual, forceWarmupSync) {
     if (!r.ok) {
       if (r.status === 401 || r.status === 403) {
         keyInput.classList.remove('hidden');
-        showNotice('需要管理密钥认证（HTTP ' + r.status + '）：请在上方输入 CPA 管理密钥后点刷新。', 'err');
+        showNotice(T('需要管理密钥认证（HTTP ') + r.status + T('）：请在上方输入 CPA 管理密钥后点刷新。'), 'err');
       } else {
-        showNotice('加载状态失败：HTTP ' + r.status, 'err');
+        showNotice(T('加载状态失败：HTTP ') + r.status, 'err');
       }
       const tr = el('tr');
       tr.appendChild(el('td', { colspan: '7', className: 'muted' }, 'HTTP ' + r.status));
@@ -677,13 +709,13 @@ async function load(manual, forceWarmupSync) {
     const nowText = new Date().toLocaleTimeString();
     document.getElementById('meta').textContent =
       'v' + (d.version || '') +
-      ' | 监控池=' + d.config.watch_groups +
-      ' | 周限额=' + (d.config.disable_on_weekly_exhausted ? '开' : '关') +
-      ' | 活跃懒探测=' + (d.config.active_lazy_probe ? '开' : '关') +
-      (d.config.dry_run ? ' | 试运行' : '') +
-      ' | 已更新 ' + nowText;
+      T(' | 监控池=') + d.config.watch_groups +
+      T(' | 周限额=') + (d.config.disable_on_weekly_exhausted ? T('开') : T('关')) +
+      T(' | 活跃懒探测=') + (d.config.active_lazy_probe ? T('开') : T('关')) +
+      (d.config.dry_run ? T(' | 试运行') : '') +
+      T(' | 已更新 ') + nowText;
 
-    envEl.appendChild(el('span', null, 'ECPA ACP 目录: ' + (d.acp_root ? d.acp_root + (d.acp_pool_enabled ? '（多账号池已开）' : '（单活账号）') : '未发现（可在插件配置填 acp_root_dir）')));
+    envEl.appendChild(el('span', null, T('ECPA ACP 目录: ') + (d.acp_root ? d.acp_root + (d.acp_pool_enabled ? T('（多账号池已开）') : T('（单活账号）')) : T('未发现（可在插件配置填 acp_root_dir）'))));
     if (d.agy_binary) {
       envEl.appendChild(el('span', null, 'agy CLI: ' + d.agy_binary + (d.agy_version ? ' (' + d.agy_version + ')' : '')));
     } else if (d.agy_error) {
@@ -696,7 +728,7 @@ async function load(manual, forceWarmupSync) {
     if (errs.length) {
       showNotice(errs.join(' | '), 'err');
     } else if (manual) {
-      showNotice('已连接并刷新成功（' + nowText + '），共检测到 ' + (d.accounts ? d.accounts.length : 0) + ' 个反重力账号。', 'ok');
+      showNotice(T('已连接并刷新成功（') + nowText + T('），共检测到 ') + (d.accounts ? d.accounts.length : 0) + T(' 个反重力账号。'), 'ok');
     } else if (!forceWarmupSync) {
       showNotice('');
     }
@@ -704,7 +736,7 @@ async function load(manual, forceWarmupSync) {
     if (!d.accounts || !d.accounts.length) {
       const tr = el('tr');
       const provs = d.providers_summary ? Object.keys(d.providers_summary).map(k => k + ':' + d.providers_summary[k]).join(', ') : '';
-      const emptyMsg = '未发现 Antigravity 账号（CPA 共加载 ' + (d.total_auth_files || 0) + ' 个凭据' + (provs ? '：' + provs : '') + '）';
+      const emptyMsg = T('未发现 Antigravity 账号（CPA 共加载 ') + (d.total_auth_files || 0) + T(' 个凭据') + (provs ? '：' + provs : '') + '）';
       tr.appendChild(el('td', { colspan: '7', className: 'muted' }, emptyMsg));
       tbody.appendChild(tr);
     } else {
@@ -722,11 +754,11 @@ async function load(manual, forceWarmupSync) {
 
         const tdSt = el('td');
         if (a.managed_disabled) {
-          tdSt.appendChild(el('span', { className: 'badge b-warn' }, '自动禁用 (' + a.managed_disabled.reason + ')'));
+          tdSt.appendChild(el('span', { className: 'badge b-warn' }, T('自动禁用 (') + a.managed_disabled.reason + ')'));
         } else if (a.disabled) {
-          tdSt.appendChild(el('span', { className: 'badge b-err' }, '手动禁用'));
+          tdSt.appendChild(el('span', { className: 'badge b-err' }, T('手动禁用')));
         } else {
-          tdSt.appendChild(el('span', { className: 'badge b-ok' }, '正常启用'));
+          tdSt.appendChild(el('span', { className: 'badge b-ok' }, T('正常启用')));
         }
         tr.appendChild(tdSt);
 
@@ -736,19 +768,19 @@ async function load(manual, forceWarmupSync) {
         if (g) {
           const parts = [];
           if (g.five_hour) parts.push('5h: ' + g.five_hour.remaining_percent + '%');
-          if (g.weekly) parts.push('周: ' + g.weekly.remaining_percent + '%');
+          if (g.weekly) parts.push(T('周: ') + g.weekly.remaining_percent + '%');
           tdQ.appendChild(el('div', null, parts.join(' / ')));
           if (g.five_hour && validTime(g.five_hour.reset_at)) {
-            tdQ.appendChild(el('div', { className: 'muted' }, '5h重置: ' + new Date(g.five_hour.reset_at).toLocaleString()));
+            tdQ.appendChild(el('div', { className: 'muted' }, T('5h重置: ') + new Date(g.five_hour.reset_at).toLocaleString()));
           }
           if (g.weekly && validTime(g.weekly.reset_at)) {
-            tdQ.appendChild(el('div', { className: 'muted' }, '周重置: ' + new Date(g.weekly.reset_at).toLocaleString()));
+            tdQ.appendChild(el('div', { className: 'muted' }, T('周重置: ') + new Date(g.weekly.reset_at).toLocaleString()));
           }
           if (a.runtime && validTime(a.runtime.last_probe_at)) {
-            tdQ.appendChild(el('div', { className: 'muted' }, '检测于 ' + new Date(a.runtime.last_probe_at).toLocaleTimeString()));
+            tdQ.appendChild(el('div', { className: 'muted' }, T('检测于 ') + new Date(a.runtime.last_probe_at).toLocaleTimeString()));
           }
         } else {
-          tdQ.appendChild(el('span', { className: 'muted' }, '尚未触发探测'));
+          tdQ.appendChild(el('span', { className: 'muted' }, T('尚未触发探测')));
         }
         if (a.runtime && a.runtime.last_error) {
           tdQ.appendChild(el('div', { className: 'muted' }, a.runtime.last_error));
@@ -759,36 +791,36 @@ async function load(manual, forceWarmupSync) {
 
         const tdW = el('td');
         const paused = !!(a.warmup && a.warmup.paused);
-        tdW.appendChild(el('span', { className: 'badge ' + (paused ? 'b-native' : 'b-ok') }, paused ? '已暂停预热' : '参与预热'));
+        tdW.appendChild(el('span', { className: 'badge ' + (paused ? 'b-native' : 'b-ok') }, paused ? T('已暂停预热') : T('参与预热')));
         if (a.warmup && validTime(a.warmup.last_warmup_at)) {
           tdW.appendChild(el('div', { className: 'muted' },
-            '上次: ' + warmupStatusLabel(a.warmup.last_warmup_status) +
+            T('上次: ') + warmupStatusLabel(a.warmup.last_warmup_status) +
             ' (' + new Date(a.warmup.last_warmup_at).toLocaleTimeString() + ')'
           ));
           if (a.warmup.last_warmup_model) {
-            tdW.appendChild(el('div', { className: 'muted' }, '模型: ' + a.warmup.last_warmup_model));
+            tdW.appendChild(el('div', { className: 'muted' }, T('模型: ') + a.warmup.last_warmup_model));
           }
         }
         if (a.warmup && validTime(a.warmup.last_weekly_reset_at)) {
-          tdW.appendChild(el('div', { className: 'muted' }, '已处理周限: ' + new Date(a.warmup.last_weekly_reset_at).toLocaleDateString()));
+          tdW.appendChild(el('div', { className: 'muted' }, T('已处理周限: ') + new Date(a.warmup.last_weekly_reset_at).toLocaleDateString()));
         }
         tr.appendChild(tdW);
 
         const tdOp = el('td');
         const opsWrap = el('div', { className: 'ops' });
         if (a.managed_disabled || a.disabled) {
-          const enBtn = el('button', { type: 'button' }, '立即启用');
+          const enBtn = el('button', { type: 'button' }, T('立即启用'));
           enBtn.addEventListener('click', () => postAction('/enable', { auth_id: a.auth_id }, enBtn));
           opsWrap.appendChild(enBtn);
         } else {
-          const wmBtn = el('button', { type: 'button' }, '立即预热');
+          const wmBtn = el('button', { type: 'button' }, T('立即预热'));
           wmBtn.addEventListener('click', () => postAction('/warmup', { auth_id: a.auth_id }, wmBtn));
           opsWrap.appendChild(wmBtn);
         }
-        const tgBtn = el('button', { type: 'button', className: 'sec' }, paused ? '恢复预热' : '暂停预热');
+        const tgBtn = el('button', { type: 'button', className: 'sec' }, paused ? T('恢复预热') : T('暂停预热'));
         tgBtn.addEventListener('click', () => postAction('/warmup-account', { auth_id: a.auth_id, paused: !paused }, tgBtn));
         opsWrap.appendChild(tgBtn);
-        const chkBtn = el('button', { type: 'button', className: 'sec' }, '单号检测');
+        const chkBtn = el('button', { type: 'button', className: 'sec' }, T('单号检测'));
         chkBtn.addEventListener('click', () => postAction('/check', { auth_id: a.auth_id }, chkBtn));
         opsWrap.appendChild(chkBtn);
         tdOp.appendChild(opsWrap);
@@ -797,44 +829,44 @@ async function load(manual, forceWarmupSync) {
       });
     }
     if (!d.events || !d.events.length) {
-      logs.appendChild(el('div', { className: 'muted' }, '暂无事件 / No events yet'));
+      logs.appendChild(el('div', { className: 'muted' }, T('暂无事件 / No events yet')));
     } else {
       d.events.forEach(e => {
-        logs.appendChild(el('div', null, '[' + new Date(e.time).toLocaleString() + '] [' + e.action + '] ' + (e.email || e.auth_id || '') + ' - ' + e.message));
+        logs.appendChild(el('div', null, '[' + new Date(e.time).toLocaleString() + '] [' + (LANG === 'en' && ACTIONS_EN[e.action] ? ACTIONS_EN[e.action] : e.action) + '] ' + (e.email || e.auth_id || '') + ' - ' + e.message));
       });
     }
   } catch (err) {
-    showNotice('网络请求失败：' + String(err), 'err');
+    showNotice(T('网络请求失败：') + String(err), 'err');
   } finally {
     refreshBtn.disabled = false;
-    refreshBtn.textContent = '刷新 / Refresh';
+    refreshBtn.textContent = T('刷新 / Refresh');
   }
 }
 async function postAction(path, payload, btn) {
   const orig = btn.textContent;
   btn.disabled = true;
-  btn.textContent = '执行中...';
+  btn.textContent = T('执行中...');
   try {
     const r = await fetch(API + path, { method: 'POST', headers: headers(), body: JSON.stringify(payload) });
     const text = await r.text();
     let data = {};
     try { data = JSON.parse(text); } catch (_) {}
     if (!r.ok) {
-      showNotice('操作失败（HTTP ' + r.status + '）：' + (data.error || text), 'err');
+      showNotice(T('操作失败（HTTP ') + r.status + '）：' + (data.error || text), 'err');
     } else if (path === '/check-all' && data.summary) {
-      showNotice('错峰初始化检测完成：成功 ' + data.summary.probed + ' 个，失败 ' + data.summary.failed + ' 个，跳过禁用 ' + data.summary.skipped + ' 个。', data.summary.failed ? 'err' : 'ok');
+      showNotice(T('错峰初始化检测完成：成功 ') + data.summary.probed + T(' 个，失败 ') + data.summary.failed + T(' 个，跳过禁用 ') + data.summary.skipped + T(' 个。'), data.summary.failed ? 'err' : 'ok');
     } else if (path === '/warmup' && data.result) {
-      showNotice(data.result.message || '预热完成', data.result.status === 'failed' || data.result.status === 'quota_exhausted' ? 'err' : 'ok');
+      showNotice(data.result.message || T('预热完成'), data.result.status === 'failed' || data.result.status === 'quota_exhausted' ? 'err' : 'ok');
     } else if (path === '/warmup' && data.mode === 'prework_now') {
-      showNotice('已提交预热批次，后台将按错峰策略依次执行', 'ok');
+      showNotice(T('已提交预热批次，后台将按错峰策略依次执行'), 'ok');
     } else if (path === '/warmup-account') {
-      showNotice(data.paused ? '已暂停该账号自动预热' : '已恢复该账号自动预热', 'ok');
+      showNotice(data.paused ? T('已暂停该账号自动预热') : T('已恢复该账号自动预热'), 'ok');
     } else {
-      showNotice('操作成功', 'ok');
+      showNotice(T('操作成功'), 'ok');
     }
     await load(false, false);
   } catch (err) {
-    showNotice('操作异常：' + String(err), 'err');
+    showNotice(T('操作异常：') + String(err), 'err');
   } finally {
     btn.disabled = false;
     btn.textContent = orig;
@@ -849,6 +881,13 @@ wPreworkEnabled.addEventListener('change', () => saveWarmupSettings(null));
 wWeeklyEnabled.addEventListener('change', () => saveWarmupSettings(null));
 saveWarmupBtn.addEventListener('click', () => saveWarmupSettings(saveWarmupBtn));
 runPreworkNowBtn.addEventListener('click', () => postAction('/warmup', { mode: 'prework_now' }, runPreworkNowBtn));
+document.getElementById('langBtn').addEventListener('click', () => {
+  LANG = LANG === 'en' ? 'zh' : 'en';
+  try { localStorage.setItem('aqg_lang', LANG); } catch (_) {}
+  applyStaticI18n();
+  load(false, true);
+});
+applyStaticI18n();
 load(false, true);
 </script>
 </body>

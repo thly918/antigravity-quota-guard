@@ -16,6 +16,8 @@ A zero-idle, 429 event-driven native CLIProxyAPI (CPA) v8 C ABI plugin that auto
 - **Circuit breaker**: Stops probing any credential that returns `403 VALIDATION_REQUIRED` or `TOS_VIOLATION`.
 - **Pre-work 5h & weekly-reset auto-warmup (v0.3.0)**: Supports dashboard-controlled switches for pre-work 5h warmup (default `05:00`, `Asia/Shanghai`, `mon-fri`, selectable `single` / `count` / `all` account modes with staggered intervals and Smart Skip) and zero-polling weekly-reset warmup across ECPA ACP, AgyRelay, and Native OAuth accounts.
 
+- **Bilingual UI (v0.3.1)**: the dashboard auto-detects browser language and has a 中文/EN toggle; plugin config descriptions are shown in Chinese / English.
+
 ## Security & Management Routes
 
 - The only unauthenticated resource is the static dashboard shell at `/v0/resource/plugins/antigravity-quota-guard/status`. It contains no credential data and does not read secrets from parent frames or browser storage.
